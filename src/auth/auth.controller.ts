@@ -8,10 +8,11 @@ import { LoginDto } from './dto/login.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 
 const REFRESH_COOKIE = 'refresh_token';
+const IS_PROD = process.env.NODE_ENV === 'production';
 const COOKIE_OPTS = {
   httpOnly: true,
-  sameSite: (process.env.NODE_ENV === 'production' ? 'none' : 'lax') as 'none' | 'lax',
-  secure: process.env.NODE_ENV === 'production',
+  sameSite: (process.env.AWAS_COOKIE_SAMESITE ?? (IS_PROD ? 'none' : 'lax')) as 'none' | 'lax' | 'strict',
+  secure: process.env.AWAS_COOKIE_SECURE ? process.env.AWAS_COOKIE_SECURE === 'true' : IS_PROD,
   maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
   path: '/',
 };

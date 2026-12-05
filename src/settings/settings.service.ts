@@ -14,6 +14,11 @@ import { ChangePasswordDto } from './dto/change-password.dto';
 import { CreateApiTokenDto } from './dto/create-api-token.dto';
 import { Toggle2FaDto } from './dto/toggle-2fa.dto';
 import { UpdateExecutionDto } from './dto/update-execution.dto';
+import {
+  DEFAULT_EXECUTION_MODE,
+  DEFAULT_MODEL_ID,
+  executionDefaults,
+} from '../config/defaults.config';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 
@@ -55,8 +60,7 @@ export class SettingsService {
       settings = await this.prisma.userSettings.create({
         data: {
           userId,
-          defaultExecutionMode: 'cloud',
-          defaultModelId: 'google/gemini-2.5-flash',
+          ...executionDefaults(),
           temperature: 0.7,
           maxTokens: 2048,
           automationFailures: true,
@@ -111,8 +115,8 @@ export class SettingsService {
             logoUrl: '',
           },
       execution: {
-        defaultExecutionMode: settings.defaultExecutionMode || 'cloud',
-        defaultModelId: settings.defaultModelId || 'google/gemini-2.5-flash',
+        defaultExecutionMode: settings.defaultExecutionMode || DEFAULT_EXECUTION_MODE,
+        defaultModelId: settings.defaultModelId || DEFAULT_MODEL_ID,
         temperature: settings.temperature ?? 0.7,
         maxTokens: settings.maxTokens ?? 2048,
       },
@@ -261,6 +265,7 @@ export class SettingsService {
       update: data,
       create: {
         userId,
+        ...executionDefaults(),
         ...data,
       },
     });
@@ -297,6 +302,7 @@ export class SettingsService {
       update: data,
       create: {
         userId,
+        ...executionDefaults(),
         ...data,
       },
     });
@@ -333,6 +339,7 @@ export class SettingsService {
       update: data,
       create: {
         userId,
+        ...executionDefaults(),
         ...data,
       },
     });
@@ -368,6 +375,7 @@ export class SettingsService {
       update: data,
       create: {
         userId,
+        ...executionDefaults(),
         ...data,
       },
     });

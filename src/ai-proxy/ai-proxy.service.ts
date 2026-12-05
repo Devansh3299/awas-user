@@ -9,6 +9,7 @@ import { TokensService } from '../tokens/tokens.service';
 import { AgentMetadataService, isSystemAgentId } from '../agents/agent-metadata.service';
 import { Request } from 'express';
 import { getMastraBaseUrl } from '../config/mastra.config';
+import { DEFAULT_EXECUTION_MODE, localFallback } from '../config/defaults.config';
 
 interface MastraResponse {
   status: number;
@@ -800,7 +801,7 @@ export class AiProxyService {
           const userSettings = await this.prisma.userSettings.findUnique({
             where: { userId },
           });
-          mode = userSettings?.defaultExecutionMode || 'cloud';
+          mode = userSettings?.defaultExecutionMode || DEFAULT_EXECUTION_MODE;
         }
 
         if (mode === 'local') {
@@ -826,12 +827,7 @@ export class AiProxyService {
               executionMode: 'local',
             };
           }
-          return {
-            providerId: 'lm-studio',
-            modelId: 'google/gemma-4-12b-qat',
-            baseUrl: 'http://127.0.0.1:1234/v1',
-            executionMode: 'local',
-          };
+          return localFallback();
         }
 
         const cloudConn =
@@ -860,12 +856,7 @@ export class AiProxyService {
       }
     }
 
-    return {
-      providerId: 'lm-studio',
-      modelId: 'google/gemma-4-12b-qat',
-      baseUrl: 'http://127.0.0.1:1234/v1',
-      executionMode: 'local',
-    };
+    return localFallback();
   }
 
   private async buildEngineHeaders(req: Request, userId: string) {
