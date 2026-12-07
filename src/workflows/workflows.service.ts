@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { WorkflowMetadataService } from './workflow-metadata.service';
 import { CreateWorkflowDto } from './dto/create-workflow.dto';
 import { UpdateWorkflowDto } from './dto/update-workflow.dto';
 import { CreateWorkflowRunDto } from './dto/create-workflow-run.dto';
@@ -18,38 +19,23 @@ const LEGACY_TEMPLATE_WORKFLOW_NAMES = new Set([
 
 @Injectable()
 export class WorkflowsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private workflowMetadata: WorkflowMetadataService,
+  ) {}
 
   async create(dto: CreateWorkflowDto, userId: string) {
-    const existing = await this.prisma.workflow.findUnique({
-      where: { workflowId: dto.workflowId },
-    });
-
-    const updateData: any = {
-      name: dto.name,
-      nodes: dto.nodes ?? [],
-      edges: dto.edges ?? [],
-      userId,
-    };
-
-    // Only set/update description if provided in DTO, preserving existing description if omitted
-    if (dto.description !== undefined) {
-      updateData.description = dto.description;
-    } else if (existing?.description !== undefined) {
-      updateData.description = existing.description;
+    const existing = await this.workflowMetadata.findByWorkflowIdOrMastraId(dto.workflowId);
+    if (existing) {
+      await this.workflowMetadata.assertOwnership(dto.workflowId, userId, true);
     }
 
-    const saved = await this.prisma.workflow.upsert({
-      where: { workflowId: dto.workflowId },
-      update: updateData,
-      create: {
-        workflowId: dto.workflowId,
-        name: dto.name,
-        description: dto.description ?? '',
-        nodes: dto.nodes ?? [],
-        edges: dto.edges ?? [],
-        userId,
-      },
+    const saved = await this.workflowMetadata.upsertWorkflowMetadata(dto.workflowId, userId, {
+      name: dto.name,
+      description: dto.description !== undefined ? dto.description : existing?.description,
+      nodes: dto.nodes ?? (Array.isArray(existing?.nodes) ? (existing.nodes as any[]) : []),
+      edges: dto.edges ?? (Array.isArray(existing?.edges) ? (existing.edges as any[]) : []),
+      source: existing?.source || 'studio',
     });
 
     if (dto.name && dto.name.trim()) {
@@ -61,23 +47,19 @@ export class WorkflowsService {
         .catch(() => {});
     }
 
-    return saved;
+    return this.workflowMetadata.formatWorkflowView(saved, null, userId);
   }
 
   async findAll(userId: string) {
-    return this.prisma.workflow.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
-    });
+    const workflows = await this.workflowMetadata.listUserAccessibleWorkflows(userId);
+    return workflows.map((wf) => this.workflowMetadata.formatWorkflowView(wf, null, userId));
   }
 
   async findOne(workflowId: string, userId: string) {
-    const workflow = await this.prisma.workflow.findUnique({
-      where: { workflowId },
-    });
+    const workflow = await this.workflowMetadata.findByWorkflowIdOrMastraId(workflowId);
 
     if (!workflow) {
-      // Check if this workflow exists in the public marketplace collection
+      // Legacy fallback: check if this workflow exists in the public marketplace collection
       const mpItem = await (this.prisma as any).marketplaceItem.findFirst({
         where: {
           OR: [{ itemId: workflowId }, { id: workflowId }],
@@ -95,6 +77,10 @@ export class WorkflowsService {
           nodes: mpItem.data?.nodes ?? [],
           edges: mpItem.data?.edges ?? [],
           userId: mpItem.userId,
+          ownerId: mpItem.userId,
+          isOwner: Boolean(mpItem.userId && String(mpItem.userId) === String(userId)),
+          isInstalled: false,
+          isPublished: true,
           isMarketplace: true,
         };
       }
@@ -102,29 +88,17 @@ export class WorkflowsService {
       throw new NotFoundException(`Workflow ${workflowId} not found`);
     }
 
-    if (workflow.userId !== userId) {
-      // Check if this workflow is published in the marketplace
-      const mpItem = await (this.prisma as any).marketplaceItem.findFirst({
-        where: { itemId: workflowId, type: 'workflow', isPublished: true },
-      });
-
-      if (mpItem) {
-        return {
-          ...workflow,
-          isMarketplace: true,
-        };
-      }
-
-      throw new ForbiddenException('You do not have permission to view this workflow');
-    }
-
-    return workflow;
+    const { isOwner, isInstalled } = await this.workflowMetadata.assertAccess(workflowId, userId);
+    const formatted = this.workflowMetadata.formatWorkflowView(workflow, null, userId);
+    return {
+      ...formatted,
+      isMarketplace: !isOwner && !isInstalled && Boolean(workflow.isPublished),
+    };
   }
 
   async update(workflowId: string, dto: UpdateWorkflowDto, userId: string) {
-    const workflow = await this.prisma.workflow.findUnique({ where: { workflowId } });
+    const workflow = await this.workflowMetadata.assertOwnership(workflowId, userId, true);
     if (!workflow) throw new NotFoundException(`Workflow ${workflowId} not found`);
-    if (workflow.userId !== userId) throw new ForbiddenException('You do not have permission to modify this workflow');
 
     const data: any = {};
     if (dto.name !== undefined) data.name = dto.name;
@@ -133,31 +107,55 @@ export class WorkflowsService {
     if (dto.edges !== undefined) data.edges = dto.edges;
 
     const updated = await this.prisma.workflow.update({
-      where: { workflowId },
+      where: { id: workflow.id },
       data,
     });
 
     if (dto.name && dto.name.trim()) {
       await this.prisma.workflowRun
         .updateMany({
-          where: { workflowId },
+          where: { workflowId: workflow.workflowId },
           data: { workflowName: dto.name.trim() },
         })
         .catch(() => {});
     }
 
-    return updated;
+    return this.workflowMetadata.formatWorkflowView(updated, null, userId);
   }
 
   async remove(workflowId: string, userId: string) {
-    const workflow = await this.prisma.workflow.findUnique({ where: { workflowId } });
+    const workflow = await this.workflowMetadata.assertOwnership(workflowId, userId, true);
     if (!workflow) throw new NotFoundException(`Workflow ${workflowId} not found`);
-    if (workflow.userId !== userId) throw new ForbiddenException('You do not have permission to delete this workflow');
 
-    // Also remove run history for the workflow
-    await this.prisma.workflowRun.deleteMany({ where: { workflowId } });
+    await this.prisma.workflowRun.deleteMany({ where: { workflowId: workflow.workflowId } });
+    await this.workflowMetadata.deleteWorkflowMetadata(workflow.workflowId, userId);
+    return { success: true, workflowId: workflow.workflowId };
+  }
 
-    return await this.prisma.workflow.delete({ where: { workflowId } });
+  async publish(workflowId: string, userId: string, dto: any) {
+    const updated = await this.workflowMetadata.publishWorkflow(workflowId, userId, {
+      ...dto,
+      isPublished: true,
+    });
+    return this.workflowMetadata.formatWorkflowView(updated, null, userId);
+  }
+
+  async unpublish(workflowId: string, userId: string) {
+    const updated = await this.workflowMetadata.unpublishWorkflow(workflowId, userId);
+    return this.workflowMetadata.formatWorkflowView(updated, null, userId);
+  }
+
+  async install(workflowId: string, userId: string) {
+    const res = await this.workflowMetadata.installWorkflow(workflowId, userId);
+    return {
+      success: true,
+      alreadyInstalled: res.alreadyInstalled,
+      workflow: this.workflowMetadata.formatWorkflowView(res.workflow, null, userId),
+    };
+  }
+
+  async uninstall(workflowId: string, userId: string) {
+    return this.workflowMetadata.uninstallWorkflow(workflowId, userId);
   }
 
   // ── Workflow Runs (Crew Studio "Runs" section) ──────────────────────────────
@@ -257,7 +255,7 @@ export class WorkflowsService {
     const parsedDate = rawTs ? new Date(rawTs) : new Date();
     const startedAt = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
 
-    const ownerUserId = existing?.userId || wf?.userId || userId;
+    const ownerUserId = userId || existing?.userId || wf?.userId;
 
     const data: any = {
       workflowId: targetWorkflowId,
@@ -285,15 +283,15 @@ export class WorkflowsService {
     return this.serializeRun(run, resolvedWorkflowName);
   }
 
-  /** List runs of one workflow (newest first). Never deletes runs on read. */
-  async findRuns(workflowId: string, _userId: string, limit?: number) {
+  /** List runs of one workflow for the authenticated user (newest first). Never deletes runs on read. */
+  async findRuns(workflowId: string, userId: string, limit?: number) {
     const [wf, runs] = await Promise.all([
       this.prisma.workflow.findUnique({
         where: { workflowId },
         select: { name: true },
       }),
       this.prisma.workflowRun.findMany({
-        where: { workflowId },
+        where: { workflowId, userId },
         orderBy: { startedAt: 'desc' },
         take: this.clampLimit(limit),
         select: this.runListSelect,
@@ -333,21 +331,25 @@ export class WorkflowsService {
     return runs.map((r: any) => ({ ...this.serializeRun(r), isPartial: true }));
   }
 
-  async findRun(runId: string, _userId: string) {
+  async findRun(runId: string, userId: string) {
     const run = await this.prisma.workflowRun.findUnique({ where: { runId } });
-    if (!run) throw new NotFoundException(`Run ${runId} not found`);
+    if (!run || (run.userId && run.userId !== userId)) {
+      throw new NotFoundException(`Run ${runId} not found`);
+    }
     return this.serializeRun(run);
   }
 
-  async removeRun(runId: string, _userId: string) {
+  async removeRun(runId: string, userId: string) {
     const run = await this.prisma.workflowRun.findUnique({ where: { runId } });
-    if (!run) throw new NotFoundException(`Run ${runId} not found`);
+    if (!run || (run.userId && run.userId !== userId)) {
+      throw new NotFoundException(`Run ${runId} not found`);
+    }
     await this.prisma.workflowRun.delete({ where: { runId } });
     return { deleted: true, runId };
   }
 
-  async clearRuns(workflowId: string, _userId: string) {
-    const res = await this.prisma.workflowRun.deleteMany({ where: { workflowId } });
+  async clearRuns(workflowId: string, userId: string) {
+    const res = await this.prisma.workflowRun.deleteMany({ where: { workflowId, userId } });
     return { deleted: res.count, workflowId };
   }
 }

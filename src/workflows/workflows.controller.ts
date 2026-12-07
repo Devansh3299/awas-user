@@ -75,9 +75,33 @@ export class WorkflowsController {
     return this.workflowsService.update(workflowId, dto, req.user.id);
   }
 
-  /** Delete a workflow */
+  /** Delete a workflow (owner-only) */
   @Delete(':workflowId')
   remove(@Param('workflowId') workflowId: string, @Request() req: any) {
     return this.workflowsService.remove(workflowId, req.user.id);
+  }
+
+  /** Publish or re-publish a workflow to the Marketplace (owner-only) */
+  @Post(':workflowId/publish')
+  publish(@Param('workflowId') workflowId: string, @Body() body: any, @Request() req: any) {
+    return this.workflowsService.publish(workflowId, req.user.id, body);
+  }
+
+  /** Unpublish a workflow from the Marketplace (owner-only) */
+  @Post(':workflowId/unpublish')
+  unpublish(@Param('workflowId') workflowId: string, @Request() req: any) {
+    return this.workflowsService.unpublish(workflowId, req.user.id);
+  }
+
+  /** Install a published Marketplace workflow into current user's Crew Studio */
+  @Post(':workflowId/install')
+  install(@Param('workflowId') workflowId: string, @Request() req: any) {
+    return this.workflowsService.install(workflowId, req.user.id);
+  }
+
+  /** Uninstall a Marketplace workflow from current user's Crew Studio */
+  @Delete(':workflowId/install')
+  uninstall(@Param('workflowId') workflowId: string, @Request() req: any) {
+    return this.workflowsService.uninstall(workflowId, req.user.id);
   }
 }

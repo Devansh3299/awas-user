@@ -144,32 +144,67 @@ model LlmConnection {
   @@map("llmConnection")
 }
 
-model Workflow {
-  id          String   @id @default(auto()) @map("_id") @db.ObjectId
-  workflowId  String   @unique   // frontend wf-xxx ID
-  name        String
-  description String?  @default("")
-  nodes       Json     @default("[]")
-  edges       Json     @default("[]")
-  userId      String   @db.ObjectId
-  user        User     @relation(fields: [userId], references: [id])
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+type WorkflowOwnerInfo {
+  name  String?
+  email String?
+}
 
+type WorkflowInstallRecord {
+  userId      String   @db.ObjectId
+  userName    String?
+  userEmail   String?
+  installedAt DateTime @default(now())
+}
+
+model Workflow {
+  id               String                  @id @default(auto()) @map("_id") @db.ObjectId
+  workflowId       String                  @unique   // frontend wf-xxx ID or Mastra workflow ID
+  mastraWorkflowId String?
+  name             String
+  description      String?                 @default("")
+  category         String?                 @default("Workflow")
+  price            String?                 @default("Free")
+  rating           String?                 @default("5.0")
+  tags             String[]                @default([])
+  version          String                  @default("1.0.0")
+  origin           String?                 @default("studio") // "code" | "dynamic" | "studio"
+  schema           Json                    @default("{}") // Mastra inputSchema, outputSchema, stateSchema, steps, stepGraph, metadata
+  nodes            Json                    @default("[]")
+  edges            Json                    @default("[]")
+  userId           String                  @db.ObjectId
+  user             User                    @relation(fields: [userId], references: [id])
+  ownerId          String?                 @db.ObjectId
+  organizationId   String?                 @db.ObjectId
+  organization     Organization?           @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+  owner            WorkflowOwnerInfo?
+  isPublished      Boolean                 @default(false)
+  publishedAt      DateTime?
+  lastPublishedAt  DateTime?
+  installedBy      WorkflowInstallRecord[]
+  clonedFrom       String?
+  source           String                  @default("studio") // "mastra" | "studio" | "clone"
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  @@index([mastraWorkflowId])
+  @@index([ownerId])
+  @@index([organizationId])
+  @@index([isPublished])
   @@map("workflow")
 }
 
 model Organization {
-  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  id        String     @id @default(auto()) @map("_id") @db.ObjectId
   name      String
-  slug      String   @unique
+  slug      String     @unique
   website   String?
   industry  String?
   logoUrl   String?
   users     User[]
   agents    Agent[]
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  workflows Workflow[]
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
 
   @@map("organization")
 }
@@ -391,7 +426,9 @@ model WorkflowRun {
 
 model AgentUpdateRequest {
   id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  itemType       String   @default("agent") // "agent" | "workflow"
   mastraAgentId  String
+  workflowId     String?
   agentName      String
   requesterId    String   @db.ObjectId
   requesterEmail String?
@@ -406,5 +443,6 @@ model AgentUpdateRequest {
   @@index([ownerId])
   @@index([requesterId])
   @@index([mastraAgentId])
+  @@index([workflowId])
   @@map("agentUpdateRequest")
 }

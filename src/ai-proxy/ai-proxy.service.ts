@@ -7,8 +7,33 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { TokensService } from '../tokens/tokens.service';
 import { AgentMetadataService, isSystemAgentId } from '../agents/agent-metadata.service';
+import { WorkflowMetadataService } from '../workflows/workflow-metadata.service';
 import { Request } from 'express';
 import { getMastraBaseUrl } from '../config/mastra.config';
+
+const WORKFLOW_EXECUTION_SCOPES = [
+  'files:read',
+  'files:write',
+  'calendar:read',
+  'calendar:write',
+  'email:read',
+  'email:draft',
+  'tasks:read',
+  'tasks:write',
+  'crm:read',
+  'crm:write',
+  'production:read',
+  'production:write',
+  'finance:read',
+  'finance:write',
+  'campaigns:read',
+  'knowledge:search',
+  'project:read',
+  'project:write',
+  'approvals:read',
+  'approvals:write',
+  'data:read',
+];
 
 interface MastraResponse {
   status: number;
@@ -19,6 +44,7 @@ interface ProxyOptions {
   injectRequestContext?: boolean;
   preserveQuery?: boolean;
   invalidateAgents?: boolean;
+  invalidateWorkflows?: boolean;
   timeoutMs?: number;
 }
 
@@ -82,10 +108,15 @@ export class AiProxyService {
     private readonly prisma: PrismaService,
     private readonly tokensService: TokensService,
     private readonly agentMetadata: AgentMetadataService,
+    private readonly workflowMetadata: WorkflowMetadataService,
   ) {}
 
   invalidateAgentCache() {
     this.agentCache = null;
+  }
+
+  invalidateWorkflowCache() {
+    this.workflowCache = null;
   }
 
   private async safeParseResponse(response: Response): Promise<any> {
@@ -615,27 +646,402 @@ export class AiProxyService {
     };
   }
 
-  async listWorkflows() {
+  async listWorkflows(forceRefresh = false): Promise<any[]> {
     const now = Date.now();
-    if (this.workflowCache && now - this.workflowCache.timestamp < this.CACHE_TTL_MS) {
+    if (!forceRefresh && this.workflowCache && now - this.workflowCache.timestamp < this.CACHE_TTL_MS) {
       return this.workflowCache.data;
     }
 
+    const baseUrl = getMastraBaseUrl();
     try {
-      const response = await fetch(`${getMastraBaseUrl()}/api/workflows`, {
-        headers: { 'Content-Type': 'application/json' },
-      });
+      const [runtimeRes, storedRes] = await Promise.all([
+        fetch(`${baseUrl}/api/workflows`, {
+          headers: { 'Content-Type': 'application/json' },
+        }),
+        fetch(`${baseUrl}/api/stored/workflows`, {
+          headers: { 'Content-Type': 'application/json' },
+        }).catch(() => null),
+      ]);
 
-      if (!response.ok) {
+      if (!runtimeRes.ok) {
         return this.workflowCache?.data || [];
       }
 
-      const data = await response.json();
-      this.workflowCache = { data, timestamp: now };
-      return data;
+      const raw = await runtimeRes.json();
+      const runtimeList = Array.isArray(raw)
+        ? raw
+        : Object.entries(raw ?? {}).map(([key, val]: [string, any]) => ({
+            id: val?.id || key,
+            ...(val ?? {}),
+          }));
+
+      const storedMap = new Map<string, any>();
+      if (storedRes && storedRes.ok) {
+        try {
+          const storedJson = await storedRes.json();
+          const storedArr = Array.isArray(storedJson?.workflows)
+            ? storedJson.workflows
+            : Array.isArray(storedJson)
+              ? storedJson
+              : [];
+          for (const sw of storedArr) {
+            if (sw?.id) storedMap.set(String(sw.id), sw);
+          }
+        } catch {
+          // ignore stored metadata enrichment errors
+        }
+      }
+
+      const allIds = new Set(runtimeList.map((w) => String(w?.id || '').trim().toLowerCase()));
+      const filteredRuntime = runtimeList.filter((wf) => {
+        const id = String(wf?.id || '').trim();
+        if (!id) return false;
+        if (wf?.isProcessorWorkflow === true || /-(input|output)-processor$/i.test(id)) return false;
+        if (/[a-z][A-Z]/.test(id) && !id.includes('-')) {
+          const kebab = id.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+          if (allIds.has(kebab)) return false;
+        }
+        return true;
+      });
+
+      const merged = filteredRuntime.map((wf) => {
+        const stored = storedMap.get(String(wf.id));
+        if (!stored) return wf;
+        return {
+          ...wf,
+          description: wf.description || stored.description || '',
+          origin: wf.origin || 'dynamic',
+          graph: stored.graph,
+          storedStatus: stored.status,
+          authorId: stored.authorId,
+          createdAt: stored.createdAt || wf.createdAt,
+          updatedAt: stored.updatedAt || wf.updatedAt,
+          metadata: {
+            ...(wf.metadata ?? {}),
+            ...(stored.metadata ?? {}),
+          },
+        };
+      });
+
+      this.workflowCache = { data: merged, timestamp: now };
+      return merged;
+    } catch {
+      return this.workflowCache?.data || [];
+    }
+  }
+
+  /**
+   * Crew Studio / Workflow Repository listing:
+   * Strictly filtered via AWAS MongoDB `Workflow` metadata to return ONLY workflows where:
+   *   - current user is `ownerId` (or legacy `userId`), OR
+   *   - current user is listed in `installedBy`.
+   * Enriched with live Mastra runtime details when available.
+   */
+  async listScopedWorkflows(userId?: string, forceRefresh = false) {
+    if (!userId) {
+      return [];
+    }
+
+    const [dbWorkflows, runtimeList] = await Promise.all([
+      this.workflowMetadata.listUserAccessibleWorkflows(userId),
+      this.listWorkflows(forceRefresh).catch(() => []),
+    ]);
+
+    const runtimeMap = new Map<string, any>();
+    for (const rt of runtimeList) {
+      if (rt?.id) runtimeMap.set(String(rt.id), rt);
+    }
+
+    return dbWorkflows.map((dbWf) => {
+      const lookupKey = dbWf.mastraWorkflowId || dbWf.workflowId;
+      return this.workflowMetadata.formatWorkflowView(
+        dbWf,
+        lookupKey ? runtimeMap.get(lookupKey) || null : null,
+        userId,
+      );
+    });
+  }
+
+  async getWorkflowDetails(req: Request, workflowId: string): Promise<MastraResponse> {
+    const userId = (req.user as any)?.id ? String((req.user as any).id) : undefined;
+    const { record } = await this.workflowMetadata.assertAccess(workflowId, userId);
+
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const baseUrl = getMastraBaseUrl();
+    const encodedId = encodeURIComponent(mastraId);
+
+    const [runtimeRes, storedRes] = await Promise.all([
+      fetch(`${baseUrl}/api/workflows/${encodedId}`, {
+        headers: { 'Content-Type': 'application/json' },
+      })
+        .then(async (r) => ({ ok: r.ok, status: r.status, data: await this.safeParseResponse(r) }))
+        .catch(() => ({ ok: false, status: 502, data: null })),
+      fetch(`${baseUrl}/api/stored/workflows/${encodedId}`, {
+        headers: { 'Content-Type': 'application/json' },
+      })
+        .then(async (r) => ({ ok: r.ok, status: r.status, data: await this.safeParseResponse(r) }))
+        .catch(() => ({ ok: false, status: 502, data: null })),
+    ]);
+
+    const runtimeData = runtimeRes.ok && runtimeRes.data ? runtimeRes.data : null;
+    const storedData = storedRes.ok && storedRes.data ? storedRes.data : null;
+
+    let mergedRuntime: any = runtimeData ? { ...runtimeData } : storedData ? { ...storedData } : null;
+    if (mergedRuntime && storedData && typeof storedData === 'object') {
+      mergedRuntime = {
+        ...mergedRuntime,
+        id: mergedRuntime.id || storedData.id || mastraId,
+        graph: storedData.graph ?? mergedRuntime.graph,
+        storedStatus: storedData.status,
+        authorId: storedData.authorId,
+        isStored: true,
+      };
+    }
+
+    if (record) {
+      return {
+        status: 200,
+        data: this.workflowMetadata.formatWorkflowView(record, mergedRuntime, userId),
+      };
+    }
+
+    if (mergedRuntime) {
+      return {
+        status: 200,
+        data: {
+          ...mergedRuntime,
+          id: mergedRuntime.id || mastraId,
+          workflowId: mergedRuntime.id || mastraId,
+          mastraWorkflowId: mergedRuntime.id || mastraId,
+          isOwner: false,
+          isInstalled: false,
+          isPublished: false,
+          installedBy: [],
+          installedCount: 0,
+        },
+      };
+    }
+
+    throw new NotFoundException(`Workflow "${workflowId}" not found.`);
+  }
+
+  async assertWorkflowOwnership(req: Request, workflowId: string) {
+    const userId = (req.user as any)?.id;
+    return this.workflowMetadata.assertOwnership(workflowId, userId, true);
+  }
+
+  async assertWorkflowAccess(req: Request, workflowId: string) {
+    const userId = (req.user as any)?.id;
+    return this.workflowMetadata.assertAccess(workflowId, userId);
+  }
+
+  async upsertStoredWorkflowForUser(req: Request): Promise<MastraResponse> {
+    const userId = (req.user as any)?.id;
+    if (!userId) {
+      throw new UnauthorizedException('Authentication required to create or update a workflow.');
+    }
+
+    const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+    const rawId = String(body.id || '').trim();
+    if (!rawId) {
+      throw new BadRequestException('Workflow id is required.');
+    }
+
+    // If workflow already exists in MongoDB, enforce strict ownership before overwriting
+    const existing = await this.workflowMetadata.findByWorkflowIdOrMastraId(rawId);
+    if (existing) {
+      await this.workflowMetadata.assertOwnership(rawId, userId, true);
+    }
+
+    const identity = await this.workflowMetadata.resolveUserIdentity(userId);
+    const enrichedBody = {
+      ...body,
+      metadata: {
+        ...(body.metadata ?? {}),
+        ownerId: identity.ownerId,
+        organizationId: identity.organizationId,
+        ownerEmail: identity.owner.email,
+        username: identity.owner.name,
+      },
+    };
+
+    const baseUrl = getMastraBaseUrl();
+    const mastraRes = await fetch(`${baseUrl}/api/stored/workflows`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(enrichedBody),
+    });
+    const mastraData = await this.safeParseResponse(mastraRes);
+    if (!mastraRes.ok) {
+      return { status: mastraRes.status, data: mastraData };
+    }
+
+    const finalId = mastraData?.id || rawId;
+    const dbRecord = await this.workflowMetadata.upsertWorkflowMetadata(finalId, userId, {
+      mastraWorkflowId: finalId,
+      name: body.name || body.metadata?.name || finalId,
+      description: body.description ?? '',
+      category: body.category || body.metadata?.category || 'Workflow',
+      origin: 'dynamic',
+      source: 'mastra',
+      schema: {
+        inputSchema: body.inputSchema ?? null,
+        outputSchema: body.outputSchema ?? null,
+        stateSchema: body.stateSchema ?? null,
+        requestContextSchema: body.requestContextSchema ?? null,
+        graph: body.graph ?? [],
+        metadata: enrichedBody.metadata,
+        source: 'mastra',
+      },
+    });
+
+    this.invalidateWorkflowCache();
+
+    return {
+      status: 201,
+      data: this.workflowMetadata.formatWorkflowView(dbRecord, mastraData, userId),
+    };
+  }
+
+  async deleteStoredWorkflowForUser(req: Request, workflowId: string): Promise<MastraResponse> {
+    const existing = await this.assertWorkflowOwnership(req, workflowId);
+    const mastraId = existing?.mastraWorkflowId || workflowId;
+
+    const baseUrl = getMastraBaseUrl();
+    await fetch(`${baseUrl}/api/stored/workflows/${encodeURIComponent(mastraId)}`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+    }).catch(() => null);
+
+    await this.workflowMetadata.deleteWorkflowMetadata(existing?.workflowId || workflowId, (req.user as any).id);
+    this.invalidateWorkflowCache();
+
+    return {
+      status: 200,
+      data: { success: true, id: existing?.workflowId || workflowId, mastraWorkflowId: mastraId },
+    };
+  }
+
+  async cloneWorkflowForUser(req: Request, sourceWorkflowId: string): Promise<MastraResponse> {
+    const userId = (req.user as any)?.id;
+    if (!userId) {
+      throw new UnauthorizedException('Authentication required to clone a workflow.');
+    }
+
+    const detail = await this.getWorkflowDetails(req, sourceWorkflowId);
+    const source = detail.data;
+    if (!source) {
+      throw new NotFoundException(`Workflow "${sourceWorkflowId}" not found.`);
+    }
+
+    const identity = await this.workflowMetadata.resolveUserIdentity(userId);
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const cloneName = String(body.name || `${source.name || sourceWorkflowId} (Copy)`).trim();
+    const slug = cloneName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 36);
+    const newWorkflowId = `wf-${slug || 'clone'}-${Date.now().toString(36)}`;
+
+    let storedMastraId: string | null = null;
+    const sourceGraph = source.graph || source.schema?.graph;
+    if (Array.isArray(sourceGraph) && sourceGraph.length > 0) {
+      const baseUrl = getMastraBaseUrl();
+      const storedRes = await fetch(`${baseUrl}/api/stored/workflows`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: newWorkflowId,
+          description: source.description || '',
+          inputSchema: source.inputSchema || { type: 'object', properties: {} },
+          outputSchema: source.outputSchema || { type: 'object', properties: {} },
+          ...(source.stateSchema ? { stateSchema: source.stateSchema } : {}),
+          graph: sourceGraph,
+          metadata: {
+            ...(source.metadata ?? {}),
+            name: cloneName,
+            source: 'clone',
+            clonedFrom: source.workflowId || sourceWorkflowId,
+            ownerId: identity.ownerId,
+            organizationId: identity.organizationId,
+            ownerEmail: identity.owner.email,
+            username: identity.owner.name,
+          },
+        }),
+      }).catch(() => null);
+
+      if (storedRes && storedRes.ok) {
+        const storedJson = await this.safeParseResponse(storedRes);
+        storedMastraId = storedJson?.id || newWorkflowId;
+      }
+    }
+
+    const dbRecord = await this.workflowMetadata.upsertWorkflowMetadata(newWorkflowId, userId, {
+      mastraWorkflowId: storedMastraId || source.mastraWorkflowId || null,
+      name: cloneName,
+      description: source.description || '',
+      category: source.category || 'Workflow',
+      price: 'Free',
+      version: '1.0.0',
+      origin: storedMastraId ? 'dynamic' : source.origin || 'studio',
+      nodes: Array.isArray(source.nodes) ? source.nodes : [],
+      edges: Array.isArray(source.edges) ? source.edges : [],
+      clonedFrom: source.workflowId || sourceWorkflowId,
+      source: 'clone',
+      schema: {
+        steps: source.steps ?? {},
+        allSteps: source.allSteps ?? {},
+        stepGraph: source.stepGraph ?? [],
+        inputSchema: source.inputSchema ?? null,
+        outputSchema: source.outputSchema ?? null,
+        stateSchema: source.stateSchema ?? null,
+        metadata: source.metadata ?? {},
+        ...(Array.isArray(sourceGraph) ? { graph: sourceGraph } : {}),
+        source: 'clone',
+        clonedFrom: source.workflowId || sourceWorkflowId,
+      },
+    });
+
+    this.invalidateWorkflowCache();
+
+    return {
+      status: 201,
+      data: this.workflowMetadata.formatWorkflowView(dbRecord, null, userId),
+    };
+  }
+
+  async streamWorkflowRequest(
+    req: Request,
+    workflowId: string,
+    subPath: string,
+    userId: string,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    await this.workflowMetadata.assertAccess(workflowId, (req.user as any)?.id);
+
+    const record = await this.workflowMetadata.findByWorkflowIdOrMastraId(workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+
+    const rawUrl = req.originalUrl || req.url || '';
+    const qIdx = rawUrl.indexOf('?');
+    const querySuffix = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+    const url = `${getMastraBaseUrl()}/api/workflows/${encodeURIComponent(mastraId)}/${subPath}${querySuffix}`;
+
+    const { headers, userLlm, requestedMode } = await this.buildEngineHeaders(req, userId);
+    headers.Accept = 'text/event-stream';
+
+    const forwardBody = this.buildExecutionBody(req.body ?? {}, req, userId, userLlm, requestedMode);
+
+    try {
+      return await fetch(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(forwardBody),
+        signal,
+      });
     } catch (err: any) {
-      if (this.workflowCache) return this.workflowCache.data;
-      throw new BadRequestException(`Failed to reach Platform Engine workflows: ${err.message}`);
+      throw new BadRequestException(`Failed to reach Platform Engine workflow stream: ${err.message}`);
     }
   }
 
@@ -674,7 +1080,7 @@ export class AiProxyService {
 
     try {
       const startRes = await fetch(
-        `${baseUrl}/api/workflows/${encodeURIComponent(workflowId)}/start?runId=${encodeURIComponent(runId)}`,
+        `${baseUrl}/api/workflows/${encodeURIComponent(workflowId)}/start-async?runId=${encodeURIComponent(runId)}`,
         {
           method: 'POST',
           headers: {
@@ -689,6 +1095,8 @@ export class AiProxyService {
             inputData: input?.inputData ?? input?.input ?? input ?? {},
             requestContext: {
               'user-id': userId,
+              'workspace-id': 'awas-workspace',
+              'granted-scopes': WORKFLOW_EXECUTION_SCOPES,
               'provider-id': resolvedProviderId,
               'model-id': resolvedModelId,
               'llm-base-url': resolvedBaseUrl,
@@ -700,14 +1108,23 @@ export class AiProxyService {
 
       const startData = await startRes.json().catch(() => ({}));
       if (!startRes.ok) {
-        throw new Error(startData?.error || `HTTP ${startRes.status} starting workflow`);
+        throw new Error(startData?.error || startData?.message || `HTTP ${startRes.status} executing workflow`);
       }
 
+      // start-async returns { status, result, steps, ... } once all steps complete
+      const finalOutput =
+        startData?.status === 'success' && startData?.result !== undefined
+          ? startData.result
+          : startData?.result ?? startData;
+
       return {
-        success: true,
+        success: startData?.status !== 'failed',
+        status: startData?.status || 'success',
         workflowId,
         runId,
-        result: startData,
+        result: finalOutput,
+        steps: startData?.steps ?? null,
+        raw: startData,
       };
     } catch (err: any) {
       throw new BadRequestException(`Failed to execute workflow: ${err.message}`);
@@ -905,8 +1322,10 @@ export class AiProxyService {
       forwardBody.requestContext = {
         ...(forwardBody.requestContext ?? {}),
         'user-id': userId,
-        'user-tier': (req.headers['x-user-tier'] as string) || 'free',
-        'tenant-id': (req.headers['x-tenant-id'] as string) || '',
+        'user-tier': (req.headers['x-user-tier'] as string) || 'pro',
+        'tenant-id': (req.headers['x-tenant-id'] as string) || 'awas-workspace',
+        'workspace-id': (req.headers['x-tenant-id'] as string) || 'awas-workspace',
+        'granted-scopes': WORKFLOW_EXECUTION_SCOPES,
         'provider-id': (req.headers['x-provider-id'] as string) || userLlm.providerId,
         'model-id': (req.headers['x-model-id'] as string) || userLlm.modelId,
         'llm-base-url': (req.headers['x-llm-base-url'] as string) || userLlm.baseUrl || '',
@@ -1188,6 +1607,9 @@ export class AiProxyService {
 
     if (options.invalidateAgents && response.ok) {
       this.invalidateAgentCache();
+    }
+    if (options.invalidateWorkflows && response.ok) {
+      this.invalidateWorkflowCache();
     }
 
     const data = await this.safeParseResponse(response);

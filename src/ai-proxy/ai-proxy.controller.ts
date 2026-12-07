@@ -507,12 +507,296 @@ export class AiProxyController {
     res.status(r.status).json(r.data);
   }
 
-  // ── Workflows ──────────────────────────────────────────────────────────────
+  // ── Workflows (Scoped Runtime, Execution, Control & Stored CRUD) ───────────
 
+  @UseGuards(OptionalJwtAuthGuard)
   @Get('workflows')
-  async listWorkflows(@Res() res: Response) {
-    const workflows = await this.aiProxyService.listWorkflows();
+  async listWorkflows(@Req() req: Request, @Res() res: Response) {
+    const forceRefresh = req.query?.refresh === 'true' || req.query?.refresh === '1';
+    const userId = (req.user as any)?.id;
+    const workflows = await this.aiProxyService.listScopedWorkflows(userId, forceRefresh);
     res.status(200).json(workflows);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('workflows/run-counts')
+  async listWorkflowRunCounts(@Req() req: Request, @Res() res: Response) {
+    const r = await this.aiProxyService.proxyRequest(req, '/api/workflows/run-counts');
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('workflows/:id')
+  async getWorkflowById(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const r = await this.aiProxyService.getWorkflowDetails(req, workflowId);
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('workflows/:id/clone')
+  async cloneWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const r = await this.aiProxyService.cloneWorkflowForUser(req, workflowId);
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('workflows/:id/runs')
+  async listMastraWorkflowRuns(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/runs`,
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('workflows/:id/runs/:runId')
+  async getMastraWorkflowRun(
+    @Param('id') workflowId: string,
+    @Param('runId') runId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/runs/${encodeURIComponent(runId)}`,
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Delete('workflows/:id/runs/:runId')
+  async deleteMastraWorkflowRun(
+    @Param('id') workflowId: string,
+    @Param('runId') runId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const record = await this.aiProxyService.assertWorkflowOwnership(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/runs/${encodeURIComponent(runId)}`,
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/create-run')
+  async createWorkflowRun(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/create-run`,
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/start')
+  async startWorkflowRun(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/start`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/start-async')
+  async startWorkflowRunAsync(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/start-async`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/stream')
+  @HttpCode(HttpStatus.OK)
+  async streamWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    return this.handleWorkflowStream(workflowId, 'stream', req, res);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/observe')
+  @HttpCode(HttpStatus.OK)
+  async observeWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    return this.handleWorkflowStream(workflowId, 'observe', req, res);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/resume')
+  async resumeWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/resume`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/resume-async')
+  async resumeWorkflowAsync(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/resume-async`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/resume-no-wait')
+  async resumeWorkflowNoWait(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/resume-no-wait`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/restart')
+  async restartWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/restart`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/restart-async')
+  async restartWorkflowAsync(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/restart-async`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/time-travel')
+  async timeTravelWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/time-travel`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/time-travel-async')
+  async timeTravelWorkflowAsync(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const r = await this.aiProxyService.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/time-travel-async`,
+      { injectRequestContext: true },
+    );
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Post('workflows/:id/time-travel-stream')
+  @HttpCode(HttpStatus.OK)
+  async timeTravelWorkflowStream(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    return this.handleWorkflowStream(workflowId, 'time-travel-stream', req, res);
   }
 
   @UseGuards(OptionalJwtAuthGuard)
@@ -522,6 +806,8 @@ export class AiProxyController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
+    const { record } = await this.aiProxyService.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
     const userId = (req.user as any)?.id || (req.headers['x-user-id'] as string) || 'default-user';
 
     if ((req.user as any)?.id) {
@@ -532,7 +818,7 @@ export class AiProxyController {
       }
     }
 
-    const result = await this.aiProxyService.runWorkflow(workflowId, req.body, userId);
+    const result = await this.aiProxyService.runWorkflow(mastraId, req.body, userId);
     if ((req.user as any)?.id) {
       try {
         await this.aiProxyService.deductTokens(userId);
@@ -540,6 +826,90 @@ export class AiProxyController {
     }
 
     res.status(200).json(result);
+  }
+
+  private async handleWorkflowStream(
+    workflowId: string,
+    subPath: string,
+    req: Request,
+    res: Response,
+  ) {
+    const userId = (req.user as any)?.id || (req.headers['x-user-id'] as string) || 'default-user';
+    const abortController = new AbortController();
+    let nodeStream: Readable | null = null;
+
+    const cleanup = () => {
+      abortController.abort();
+      if (nodeStream && !nodeStream.destroyed) {
+        nodeStream.destroy();
+      }
+    };
+    req.once('close', cleanup);
+
+    const engineResponse = await this.aiProxyService.streamWorkflowRequest(
+      req,
+      workflowId,
+      subPath,
+      userId,
+      abortController.signal,
+    );
+
+    if (!engineResponse.ok || !engineResponse.body) {
+      const errJson = await engineResponse.json().catch(() => ({ error: `HTTP ${engineResponse.status}` }));
+      res.status(engineResponse.status || 502).json(errJson);
+      return;
+    }
+
+    const contentType = engineResponse.headers.get('content-type') || 'text/event-stream; charset=utf-8';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    nodeStream = Readable.fromWeb(engineResponse.body as any);
+    nodeStream.on('data', (chunk) => res.write(chunk));
+    nodeStream.on('end', () => res.end());
+    nodeStream.on('error', () => res.end());
+  }
+
+  // ── Stored / Dynamic Workflows CRUD ────────────────────────────────────────
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('stored/workflows')
+  async listStoredWorkflows(@Req() req: Request, @Res() res: Response) {
+    const userId = (req.user as any)?.id;
+    const workflows = await this.aiProxyService.listScopedWorkflows(userId, false);
+    res.status(200).json({ workflows, total: workflows.length });
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('stored/workflows')
+  async upsertStoredWorkflow(@Req() req: Request, @Res() res: Response) {
+    const r = await this.aiProxyService.upsertStoredWorkflowForUser(req);
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(OptionalJwtAuthGuard)
+  @Get('stored/workflows/:id')
+  async getStoredWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const r = await this.aiProxyService.getWorkflowDetails(req, workflowId);
+    res.status(r.status).json(r.data);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Delete('stored/workflows/:id')
+  async deleteStoredWorkflow(
+    @Param('id') workflowId: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const r = await this.aiProxyService.deleteStoredWorkflowForUser(req, workflowId);
+    res.status(r.status).json(r.data);
   }
 
   // ── Memory & Threads ───────────────────────────────────────────────────────
