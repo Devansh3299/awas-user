@@ -103,6 +103,93 @@ export class AgentMetadataService {
     });
   }
 
+  /**
+   * Fast projection query for Agent Repository / Automations list views.
+   * Computes `toolsCount` inside MongoDB and omits heavy `schema.instructions`,
+   * `schema.tools`, `schema.workflows`, and `schema.agents` payloads.
+   */
+  async listUserAccessibleAgentSummaries(userId: string) {
+    if (!isValidObjectId(userId)) {
+      return [];
+    }
+
+    const userOid = { $oid: userId };
+    try {
+      const rows = (await this.prisma.agent.aggregateRaw({
+        pipeline: [
+          {
+            $match: {
+              $or: [
+                { ownerId: userOid },
+                { 'installedBy.userId': userOid },
+              ],
+            },
+          },
+          { $sort: { updatedAt: -1, createdAt: -1 } },
+          {
+            $project: {
+              _id: 0,
+              mastraAgentId: 1,
+              name: 1,
+              description: 1,
+              category: 1,
+              price: 1,
+              source: 1,
+              isPublished: 1,
+              ownerId: 1,
+              owner: { name: 1, email: 1 },
+              'installedBy.userId': 1,
+              'schema.modelId': 1,
+              'schema.model': 1,
+              'schema.type': 1,
+              'schema.provider': 1,
+              toolsCount: {
+                $cond: [
+                  { $isArray: '$schema.tools' },
+                  { $size: '$schema.tools' },
+                  {
+                    $cond: [
+                      { $eq: [{ $type: '$schema.tools' }, 'object'] },
+                      { $size: { $objectToArray: '$schema.tools' } },
+                      0,
+                    ],
+                  },
+                ],
+              },
+              createdAt: 1,
+            },
+          },
+        ],
+      })) as unknown;
+
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      return this.prisma.agent.findMany({
+        where: {
+          OR: [
+            { ownerId: userId },
+            { installedBy: { some: { userId } } },
+          ],
+        },
+        select: {
+          mastraAgentId: true,
+          name: true,
+          description: true,
+          category: true,
+          price: true,
+          source: true,
+          isPublished: true,
+          ownerId: true,
+          owner: true,
+          installedBy: true,
+          schema: true,
+          createdAt: true,
+        },
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+      });
+    }
+  }
+
   async listPublishedAgents(filters?: { category?: string; search?: string }) {
     const where: any = { isPublished: true };
     if (filters?.category && filters.category !== 'All') {
@@ -367,6 +454,59 @@ export class AgentMetadataService {
     });
 
     return { success: true, mastraAgentId: record.mastraAgentId, agent: updated };
+  }
+
+  formatAgentSummary(dbAgent: any, currentUserId?: string | null) {
+    const extractOid = (val: any): string | null => {
+      if (!val) return null;
+      if (typeof val === 'object' && typeof val.$oid === 'string') return val.$oid;
+      return String(val);
+    };
+    const extractDate = (val: any) => {
+      if (!val) return null;
+      if (typeof val === 'object' && val.$date !== undefined) return val.$date;
+      return val;
+    };
+
+    const schema = (dbAgent?.schema ?? {}) as Record<string, any>;
+    const installedBy = Array.isArray(dbAgent?.installedBy) ? dbAgent.installedBy : [];
+    const uid = currentUserId ? String(currentUserId) : null;
+    const ownerId = extractOid(dbAgent?.ownerId);
+    const isOwner = Boolean(uid && ownerId && ownerId === uid);
+    const isInstalled = Boolean(uid && installedBy.some((r: any) => extractOid(r?.userId) === uid));
+    const ownerName = dbAgent?.owner?.name || dbAgent?.owner?.email?.split('@')[0] || 'Creator';
+
+    let toolsCount = typeof dbAgent?.toolsCount === 'number' ? dbAgent.toolsCount : 0;
+    if (typeof dbAgent?.toolsCount !== 'number' && schema.tools) {
+      toolsCount = Array.isArray(schema.tools)
+        ? schema.tools.length
+        : typeof schema.tools === 'object'
+          ? Object.keys(schema.tools).length
+          : 0;
+    }
+
+    const type = dbAgent?.category || schema.type || schema.provider || 'Assistant';
+    const model = schema.modelId || schema.model || 'google/gemma-4-12b-qat';
+
+    return {
+      id: dbAgent?.mastraAgentId,
+      mastraAgentId: dbAgent?.mastraAgentId,
+      name: dbAgent?.name || dbAgent?.mastraAgentId,
+      description: dbAgent?.description ?? '',
+      category: type,
+      type,
+      modelId: model,
+      model,
+      price: dbAgent?.price || 'Free',
+      toolsCount,
+      username: ownerName,
+      ...(!isOwner ? { owner: { name: ownerName } } : {}),
+      isOwner,
+      isInstalled,
+      isPublished: Boolean(dbAgent?.isPublished),
+      source: dbAgent?.source || 'repository',
+      createdAt: extractDate(dbAgent?.createdAt),
+    };
   }
 
   formatAgentView(dbAgent: any, runtimeAgent: any = null, currentUserId?: string | null) {

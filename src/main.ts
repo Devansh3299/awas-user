@@ -16,6 +16,10 @@ async function bootstrap() {
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
   });
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
-  await app.listen(process.env.PORT ?? 3000);
+  const server = await app.listen(process.env.PORT ?? 3000);
+  // Allow long-running local LM Studio model loading & multi-step workflow streams (10 min)
+  server.requestTimeout = 600_000;
+  server.headersTimeout = 610_000;
+  server.keepAliveTimeout = 610_000;
 }
 bootstrap();

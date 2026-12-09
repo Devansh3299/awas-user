@@ -346,7 +346,8 @@ export class LlmConnectionService {
 
     // 1. Try querying lms CLI for device topology and models
     try {
-      const lmsBin = path.join(os.homedir(), '.lmstudio', 'bin', 'lms');
+      const lmsBinName = process.platform === 'win32' ? 'lms.exe' : 'lms';
+      const lmsBin = path.join(os.homedir(), '.lmstudio', 'bin', lmsBinName);
       if (fs.existsSync(lmsBin)) {
         // Link status
         const linkRes = spawnSync(lmsBin, ['link', 'status'], {

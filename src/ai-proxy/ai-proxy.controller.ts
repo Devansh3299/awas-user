@@ -226,19 +226,33 @@ export class AiProxyController {
     let nodeStream: Readable | null = null;
 
     const cleanup = () => {
-      abortController.abort();
+      if (!abortController.signal.aborted) {
+        abortController.abort();
+      }
       if (nodeStream && !nodeStream.destroyed) {
         nodeStream.destroy();
       }
     };
-    req.once('close', cleanup);
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        cleanup();
+      }
+    });
 
-    const engineResponse = await this.aiProxyService.streamRequest(
-      req,
-      agentId,
-      userId,
-      abortController.signal,
-    );
+    let engineResponse: globalThis.Response;
+    try {
+      engineResponse = await this.aiProxyService.streamRequest(
+        req,
+        agentId,
+        userId,
+        abortController.signal,
+      );
+    } catch (err: any) {
+      if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+        return;
+      }
+      throw err;
+    }
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -818,14 +832,44 @@ export class AiProxyController {
       }
     }
 
-    const result = await this.aiProxyService.runWorkflow(mastraId, req.body, userId);
-    if ((req.user as any)?.id) {
-      try {
-        await this.aiProxyService.deductTokens(userId);
-      } catch {}
-    }
+    const abortController = new AbortController();
+    res.once('close', () => {
+      if (!res.writableEnded && !abortController.signal.aborted) {
+        abortController.abort();
+      }
+    });
 
-    res.status(200).json(result);
+    const requestedMode = (req.headers['x-execution-mode'] as string) || undefined;
+    const headerOverrides = {
+      providerId: (req.headers['x-provider-id'] as string) || undefined,
+      modelId: (req.headers['x-model-id'] as string) || undefined,
+      llmBaseUrl: (req.headers['x-llm-base-url'] as string) || undefined,
+    };
+
+    try {
+      const result = await this.aiProxyService.runWorkflow(
+        mastraId,
+        { ...headerOverrides, ...(req.body && typeof req.body === 'object' ? req.body : {}) },
+        userId,
+        requestedMode,
+        abortController.signal,
+      );
+      if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+        return;
+      }
+      if ((req.user as any)?.id) {
+        try {
+          await this.aiProxyService.deductTokens(userId);
+        } catch {}
+      }
+
+      res.status(200).json(result);
+    } catch (err: any) {
+      if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+        return;
+      }
+      throw err;
+    }
   }
 
   private async handleWorkflowStream(
@@ -839,20 +883,38 @@ export class AiProxyController {
     let nodeStream: Readable | null = null;
 
     const cleanup = () => {
-      abortController.abort();
+      if (!abortController.signal.aborted) {
+        abortController.abort();
+      }
       if (nodeStream && !nodeStream.destroyed) {
         nodeStream.destroy();
       }
     };
-    req.once('close', cleanup);
+    res.once('close', () => {
+      if (!res.writableEnded) {
+        cleanup();
+      }
+    });
 
-    const engineResponse = await this.aiProxyService.streamWorkflowRequest(
-      req,
-      workflowId,
-      subPath,
-      userId,
-      abortController.signal,
-    );
+    let engineResponse: globalThis.Response;
+    try {
+      engineResponse = await this.aiProxyService.streamWorkflowRequest(
+        req,
+        workflowId,
+        subPath,
+        userId,
+        abortController.signal,
+      );
+    } catch (err: any) {
+      if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+        return;
+      }
+      throw err;
+    }
+
+    if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+      return;
+    }
 
     if (!engineResponse.ok || !engineResponse.body) {
       const errJson = await engineResponse.json().catch(() => ({ error: `HTTP ${engineResponse.status}` }));
@@ -868,9 +930,17 @@ export class AiProxyController {
     res.flushHeaders();
 
     nodeStream = Readable.fromWeb(engineResponse.body as any);
-    nodeStream.on('data', (chunk) => res.write(chunk));
-    nodeStream.on('end', () => res.end());
-    nodeStream.on('error', () => res.end());
+    nodeStream.on('data', (chunk) => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(chunk);
+      }
+    });
+    nodeStream.on('end', () => {
+      if (!res.writableEnded) res.end();
+    });
+    nodeStream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
   }
 
   // ── Stored / Dynamic Workflows CRUD ────────────────────────────────────────

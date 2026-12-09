@@ -224,27 +224,14 @@ export class AiProxyService {
    *   - current user is listed in `installedBy`.
    * Enriched with live Mastra runtime details when available (gracefully falls back to MongoDB metadata).
    */
-  async listScopedAgents(userId?: string, forceRefresh = false) {
+  async listScopedAgents(userId?: string, _forceRefresh = false) {
     if (!userId) {
       return [];
     }
 
-    const [dbAgents, runtimeList] = await Promise.all([
-      this.agentMetadata.listUserAccessibleAgents(userId),
-      this.listAgents(forceRefresh).catch(() => []),
-    ]);
-
-    const runtimeMap = new Map<string, any>();
-    for (const rt of runtimeList) {
-      if (rt?.id) runtimeMap.set(String(rt.id), rt);
-    }
-
-    return dbAgents.map((dbAgent) =>
-      this.agentMetadata.formatAgentView(
-        dbAgent,
-        runtimeMap.get(dbAgent.mastraAgentId) || null,
-        userId,
-      ),
+    const dbAgents = await this.agentMetadata.listUserAccessibleAgentSummaries(userId);
+    return dbAgents.map((dbAgent: any) =>
+      this.agentMetadata.formatAgentSummary(dbAgent, userId),
     );
   }
 
@@ -737,29 +724,15 @@ export class AiProxyService {
    *   - current user is listed in `installedBy`.
    * Enriched with live Mastra runtime details when available.
    */
-  async listScopedWorkflows(userId?: string, forceRefresh = false) {
+  async listScopedWorkflows(userId?: string, _forceRefresh = false) {
     if (!userId) {
       return [];
     }
 
-    const [dbWorkflows, runtimeList] = await Promise.all([
-      this.workflowMetadata.listUserAccessibleWorkflows(userId),
-      this.listWorkflows(forceRefresh).catch(() => []),
-    ]);
-
-    const runtimeMap = new Map<string, any>();
-    for (const rt of runtimeList) {
-      if (rt?.id) runtimeMap.set(String(rt.id), rt);
-    }
-
-    return dbWorkflows.map((dbWf) => {
-      const lookupKey = dbWf.mastraWorkflowId || dbWf.workflowId;
-      return this.workflowMetadata.formatWorkflowView(
-        dbWf,
-        lookupKey ? runtimeMap.get(lookupKey) || null : null,
-        userId,
-      );
-    });
+    const dbWorkflows = await this.workflowMetadata.listUserAccessibleWorkflowSummaries(userId);
+    return dbWorkflows.map((dbWf: any) =>
+      this.workflowMetadata.formatWorkflowSummary(dbWf, null, userId),
+    );
   }
 
   async getWorkflowDetails(req: Request, workflowId: string): Promise<MastraResponse> {
@@ -1041,11 +1014,18 @@ export class AiProxyService {
         signal,
       });
     } catch (err: any) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
       throw new BadRequestException(`Failed to reach Platform Engine workflow stream: ${err.message}`);
     }
   }
 
-  async runWorkflow(workflowId: string, input: any, userId: string, executionMode?: string) {
+  async runWorkflow(
+    workflowId: string,
+    input: any,
+    userId: string,
+    executionMode?: string,
+    signal?: AbortSignal,
+  ) {
     const baseUrl = getMastraBaseUrl();
     const userLlm = await this.getUserLlmContext(userId, executionMode);
     const resolvedProviderId = input?.providerId || userLlm.providerId;
@@ -1061,6 +1041,7 @@ export class AiProxyService {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ resourceId: userId }),
+          signal,
         },
       );
 
@@ -1075,6 +1056,7 @@ export class AiProxyService {
         throw new Error('Engine did not return a runId for workflow execution');
       }
     } catch (err: any) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
       throw new BadRequestException(`Failed to initialize workflow run: ${err.message}`);
     }
 
@@ -1103,6 +1085,7 @@ export class AiProxyService {
               'execution-mode': resolvedMode,
             },
           }),
+          signal,
         },
       );
 
@@ -1120,6 +1103,7 @@ export class AiProxyService {
       return {
         success: startData?.status !== 'failed',
         status: startData?.status || 'success',
+        error: startData?.error ?? null,
         workflowId,
         runId,
         result: finalOutput,
@@ -1127,6 +1111,7 @@ export class AiProxyService {
         raw: startData,
       };
     } catch (err: any) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
       throw new BadRequestException(`Failed to execute workflow: ${err.message}`);
     }
   }
@@ -1359,6 +1344,7 @@ export class AiProxyService {
         signal,
       });
     } catch (err: any) {
+      if (signal?.aborted || err?.name === 'AbortError') throw err;
       throw new BadRequestException(`Failed to reach Platform Engine: ${err.message}`);
     }
   }

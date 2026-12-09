@@ -107,6 +107,83 @@ export class WorkflowMetadataService {
     });
   }
 
+  /**
+   * Fast projection query for Crew Studio / Automations list views.
+   * Computes `nodesCount` inside MongoDB and omits heavy `nodes`, `edges`, and `schema` payloads.
+   */
+  async listUserAccessibleWorkflowSummaries(userId: string) {
+    if (!isValidObjectId(userId)) {
+      return [];
+    }
+
+    const userOid = { $oid: userId };
+    try {
+      const rows = (await this.prisma.workflow.aggregateRaw({
+        pipeline: [
+          {
+            $match: {
+              $or: [
+                { ownerId: userOid },
+                { userId: userOid },
+                { 'installedBy.userId': userOid },
+              ],
+            },
+          },
+          { $sort: { updatedAt: -1, createdAt: -1 } },
+          {
+            $project: {
+              _id: 0,
+              workflowId: 1,
+              mastraWorkflowId: 1,
+              name: 1,
+              description: 1,
+              source: 1,
+              isPublished: 1,
+              userId: 1,
+              ownerId: 1,
+              owner: { name: 1, email: 1 },
+              'installedBy.userId': 1,
+              nodesCount: {
+                $cond: [{ $isArray: '$nodes' }, { $size: '$nodes' }, 0],
+              },
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          },
+        ],
+      })) as unknown;
+
+      return Array.isArray(rows) ? rows : [];
+    } catch {
+      // Fallback to Prisma select if aggregateRaw is unavailable
+      return this.prisma.workflow.findMany({
+        where: {
+          OR: [
+            { ownerId: userId },
+            { userId },
+            { installedBy: { some: { userId } } },
+          ],
+        },
+        select: {
+          workflowId: true,
+          mastraWorkflowId: true,
+          name: true,
+          description: true,
+          source: true,
+          isPublished: true,
+          userId: true,
+          ownerId: true,
+          owner: true,
+          installedBy: true,
+          nodes: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
+      });
+    }
+  }
+
   async listPublishedWorkflows(filters?: { category?: string; search?: string }) {
     const where: any = { isPublished: true };
     if (filters?.category && filters.category !== 'All') {
@@ -616,6 +693,48 @@ export class WorkflowMetadataService {
       workflowId: record.workflowId,
       mastraWorkflowId: record.mastraWorkflowId,
       workflow: updated,
+    };
+  }
+
+  formatWorkflowSummary(dbWorkflow: any, runtimeWorkflow: any = null, currentUserId?: string | null) {
+    const extractOid = (val: any): string | null => {
+      if (!val) return null;
+      if (typeof val === 'object' && typeof val.$oid === 'string') return val.$oid;
+      return String(val);
+    };
+    const extractDate = (val: any) => {
+      if (!val) return null;
+      if (typeof val === 'object' && val.$date !== undefined) return val.$date;
+      return val;
+    };
+
+    const installedBy = Array.isArray(dbWorkflow?.installedBy) ? dbWorkflow.installedBy : [];
+    const uid = currentUserId ? String(currentUserId) : null;
+    const ownerId = extractOid(dbWorkflow?.ownerId) || extractOid(dbWorkflow?.userId);
+    const isOwner = Boolean(uid && ownerId && ownerId === uid);
+    const isInstalled = Boolean(uid && installedBy.some((r: any) => extractOid(r?.userId) === uid));
+    const ownerName = dbWorkflow?.owner?.name || dbWorkflow?.owner?.email?.split('@')[0] || 'Creator';
+    const workflowKey = dbWorkflow?.workflowId || dbWorkflow?.mastraWorkflowId || runtimeWorkflow?.id;
+    const nodesCount =
+      typeof dbWorkflow?.nodesCount === 'number'
+        ? dbWorkflow.nodesCount
+        : Array.isArray(dbWorkflow?.nodes)
+          ? dbWorkflow.nodes.length
+          : 0;
+
+    const source = dbWorkflow?.source || (dbWorkflow?.mastraWorkflowId ? 'mastra' : 'studio');
+
+    return {
+      workflowId: workflowKey,
+      name: dbWorkflow?.name || runtimeWorkflow?.name || workflowKey,
+      description: dbWorkflow?.description ?? runtimeWorkflow?.description ?? '',
+      source,
+      nodesCount,
+      isOwner,
+      isInstalled,
+      isPublished: Boolean(dbWorkflow?.isPublished),
+      ...(!isOwner ? { owner: { name: ownerName } } : {}),
+      createdAt: extractDate(dbWorkflow?.createdAt) || runtimeWorkflow?.createdAt || null,
     };
   }
 

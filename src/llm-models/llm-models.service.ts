@@ -34,9 +34,13 @@ export const PROVIDER_CATALOGUE = [
     supportsBaseUrl: false,
     docsUrl: 'https://aistudio.google.com/app/apikey',
     models: [
-      { modelId: 'google/gemini-2.0-flash', label: 'Gemini 2.0 Flash', contextWindow: 1000000, recommended: true },
-      { modelId: 'google/gemini-1.5-pro', label: 'Gemini 1.5 Pro', contextWindow: 2000000, recommended: false },
-      { modelId: 'google/gemini-1.5-flash', label: 'Gemini 1.5 Flash', contextWindow: 1000000, recommended: false },
+      { modelId: 'google/gemini-3.5-flash', label: 'Gemini 3.5 Flash', contextWindow: 1048576, recommended: true },
+      { modelId: 'google/gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-4-neon', label: 'Gemini 4 Neon', contextWindow: 1048576, recommended: false },
     ],
     envVars: ['GOOGLE_GENERATIVE_AI_API_KEY'],
   },
@@ -152,6 +156,19 @@ export class LlmModelsService {
       // ignore
     }
 
+    // Auto-discover live Google Gemini models when an API key is configured
+    const geminiConn = connectionMap.get('gemini');
+    const geminiSaved = configMap.get('gemini');
+    const geminiPlainKey =
+      this.decodeApiKey(geminiConn?.apiKey || geminiSaved?.apiKey) ||
+      process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+      process.env.GEMINI_API_KEY ||
+      '';
+    let liveGeminiModels: any[] = [];
+    if (geminiPlainKey && !geminiPlainKey.includes('your-')) {
+      liveGeminiModels = await this.fetchLiveGeminiModels(geminiPlainKey);
+    }
+
     return PROVIDER_CATALOGUE.map((provider) => {
       const saved = configMap.get(provider.providerId);
       const conn = connectionMap.get(provider.providerId);
@@ -159,7 +176,9 @@ export class LlmModelsService {
 
       let models: any[] = [...provider.models];
 
-      if (provider.providerId === 'lm-studio' && liveLmStudioModels.length > 0) {
+      if (provider.providerId === 'gemini' && liveGeminiModels.length > 0) {
+        models = liveGeminiModels;
+      } else if (provider.providerId === 'lm-studio' && liveLmStudioModels.length > 0) {
         models = liveLmStudioModels.map((m: any) => ({
           modelId: m.modelId || m.id,
           label: m.label || m.name || m.modelId || m.id,
@@ -564,9 +583,70 @@ export class LlmModelsService {
     }
   }
 
+  private readonly geminiModelsCache = new Map<string, { expiresAt: number; models: any[] }>();
+
+  private async fetchLiveGeminiModels(apiKey: string): Promise<any[]> {
+    const cached = this.geminiModelsCache.get(apiKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.models;
+    }
+
+    try {
+      const resp = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+        { signal: AbortSignal.timeout(5000) },
+      );
+      if (!resp.ok) return [];
+      const data: any = await resp.json();
+      const rawList = Array.isArray(data?.models) ? data.models : [];
+
+      const EXCLUDED_RE = /(-tts|-image|nano-banana|lyria|transcribe|robotics|computer-use|embed)/i;
+      const models = rawList
+        .filter((m: any) => {
+          const methods: string[] = Array.isArray(m?.supportedGenerationMethods)
+            ? m.supportedGenerationMethods
+            : [];
+          if (!methods.includes('generateContent')) return false;
+          const rawName = String(m?.name || '').replace(/^models\//, '');
+          if (!rawName || EXCLUDED_RE.test(rawName)) return false;
+          return rawName.startsWith('gemini-') || rawName.startsWith('gemma-');
+        })
+        .map((m: any) => {
+          const rawName = String(m.name).replace(/^models\//, '');
+          return {
+            modelId: `google/${rawName}`,
+            label: m.displayName || rawName,
+            contextWindow: Number(m.inputTokenLimit) || 1048576,
+            recommended:
+              rawName === 'gemini-3.5-flash' ||
+              rawName === 'gemini-2.5-flash' ||
+              rawName === 'gemini-3.8-flash' ||
+              rawName === 'gemini-4-hydrogen',
+          };
+        })
+        // Newest / recommended Gemini models first
+        .reverse();
+
+      if (models.length > 0) {
+        this.geminiModelsCache.set(apiKey, {
+          expiresAt: Date.now() + 5 * 60_000,
+          models,
+        });
+      }
+      return models;
+    } catch {
+      return [];
+    }
+  }
+
   private decodeApiKey(key?: string | null): string | undefined {
     if (!key) return undefined;
-    if (key.startsWith('gsk_') || key.startsWith('sk-') || key.startsWith('AIza')) {
+    if (
+      key.startsWith('gsk_') ||
+      key.startsWith('sk-') ||
+      key.startsWith('AIza') ||
+      key.startsWith('AQ.')
+    ) {
       return key;
     }
     try {
