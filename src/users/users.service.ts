@@ -6,7 +6,7 @@ import * as bcrypt from 'bcrypt';
 export class UsersService {
   constructor(private prisma: PrismaService) {}
 
-  async create(email: string, passwordHash: string, role: string = 'user') {
+  async create(email: string, passwordHash: string, role: string = 'user', name?: string) {
     const existing = await this.prisma.user.findUnique({
       where: { email },
     });
@@ -18,6 +18,7 @@ export class UsersService {
         email,
         passwordHash,
         role,
+        ...(name?.trim() ? { name: name.trim() } : {}),
       },
     });
   }

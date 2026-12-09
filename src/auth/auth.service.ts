@@ -22,9 +22,9 @@ export class AuthService {
     return null;
   }
 
-  async signup(email: string, pass: string, role?: string) {
+  async signup(email: string, pass: string, role?: string, name?: string) {
     const hash = await bcrypt.hash(pass, 10);
-    const user = await this.usersService.create(email, hash, role);
+    const user = await this.usersService.create(email, hash, role, name);
     const { passwordHash, ...result } = user;
     return result;
   }
@@ -47,7 +47,7 @@ export class AuthService {
     return {
       access_token,
       refresh_token,
-      user: { id: user.id, email: user.email, role: user.role },
+      user: { id: user.id, email: user.email, name: user.name ?? null, role: user.role },
     };
   }
 
@@ -61,14 +61,31 @@ export class AuthService {
     const payload = { email: user.email, sub: user.id, role: user.role };
     return {
       access_token: this.jwtService.sign(payload),
-      user: { id: user.id, email: user.email, role: user.role },
+      user: { id: user.id, email: user.email, name: user.name ?? null, role: user.role },
     };
   }
 
   async logout(userId: string) {
-    await this.prisma.user.update({
+    await this.prisma.user.updateMany({
       where: { id: userId },
       data: { refreshToken: null },
     });
+  }
+
+  async logoutByRefreshToken(userId: string, rawRefreshToken: string) {
+    try {
+      const user = await this.prisma.user.findUnique({ where: { id: userId } });
+      if (!user?.refreshToken) return;
+
+      const valid = await bcrypt.compare(rawRefreshToken, user.refreshToken);
+      if (valid) {
+        await this.prisma.user.update({
+          where: { id: userId },
+          data: { refreshToken: null },
+        });
+      }
+    } catch {
+      // Ignore malformed ObjectId or missing user on cookie-based logout fallback
+    }
   }
 }
