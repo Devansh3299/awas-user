@@ -1537,4 +1537,18 @@ export class AiProxyController {
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
     res.status(200).send(asset.buffer);
   }
+
+  @Get('generated-documents/:fileName')
+  async getGeneratedDocument(@Param('fileName') fileName: string, @Res() res: Response) {
+    const asset = await this.aiProxyService.proxyAsset(
+      `/api/generated-documents/${encodeURIComponent(fileName)}`,
+    );
+    if (!asset.buffer) {
+      res.status(asset.status).json({ error: 'Document not found' });
+      return;
+    }
+    res.setHeader('Content-Type', asset.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.status(200).send(asset.buffer);
+  }
 }
