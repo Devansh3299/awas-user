@@ -1634,6 +1634,104 @@ export class AiProxyService {
     }
   }
 
+  private findStageDocumentInPayload(
+    payload: any,
+    targetFileName: string,
+    depth = 0,
+  ): { title?: string; content: string; modelUsed?: string } | null {
+    if (!payload || depth > 8) return null;
+    if (typeof payload === 'string') {
+      if (!payload.includes(targetFileName)) return null;
+      const trimmed = payload.trim();
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          return this.findStageDocumentInPayload(JSON.parse(trimmed), targetFileName, depth + 1);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+    if (Array.isArray(payload)) {
+      for (const item of payload) {
+        const hit = this.findStageDocumentInPayload(item, targetFileName, depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    if (typeof payload === 'object') {
+      const urlFields = [
+        payload.documentUrl,
+        payload.htmlUrl,
+        payload.fileUrl,
+        payload.fileName,
+      ].filter((v) => typeof v === 'string');
+      const matchesTarget = urlFields.some((u: string) => u.includes(targetFileName));
+      const bodyText =
+        typeof payload.document === 'string' && payload.document.trim()
+          ? payload.document
+          : typeof payload.markdownContent === 'string' && payload.markdownContent.trim()
+            ? payload.markdownContent
+            : typeof payload.content === 'string' && payload.content.trim()
+              ? payload.content
+              : '';
+      if (matchesTarget && bodyText) {
+        return {
+          title: typeof payload.title === 'string' ? payload.title : undefined,
+          content: bodyText,
+          modelUsed: typeof payload.modelUsed === 'string' ? payload.modelUsed : undefined,
+        };
+      }
+      for (const val of Object.values(payload)) {
+        const hit = this.findStageDocumentInPayload(val, targetFileName, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  }
+
+  async recoverGeneratedDocumentFromWorkflowRuns(
+    fileName: string,
+    embed = false,
+  ): Promise<{ contentType: string; buffer: Buffer } | null> {
+    try {
+      const runs = await this.prisma.workflowRun.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+        select: {
+          workflowName: true,
+          outputResult: true,
+          timelineTree: true,
+          logs: true,
+        },
+      });
+      for (const run of runs) {
+        const hit =
+          this.findStageDocumentInPayload(run.timelineTree, fileName) ||
+          this.findStageDocumentInPayload(run.outputResult, fileName) ||
+          this.findStageDocumentInPayload(run.logs, fileName);
+        if (hit) {
+          const html = renderInteractiveDocumentHtml({
+            title: hit.title || fileName,
+            projectTitle: run.workflowName || 'AWAS Deliverable',
+            format: 'markdown',
+            content: hit.content,
+            modelUsed: hit.modelUsed,
+          });
+          await this.saveGeneratedDocumentToDb(fileName, html, 'text/html; charset=utf-8');
+          const outHtml = embed ? stripHtmlEnhancements(html) : html;
+          return {
+            contentType: 'text/html; charset=utf-8',
+            buffer: Buffer.from(outHtml, 'utf8'),
+          };
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   async getGeneratedDocumentFromDb(
     fileName: string,
     embed = false,
@@ -1645,15 +1743,17 @@ export class AiProxyService {
         limit: 1,
       });
       const doc = res?.cursor?.firstBatch?.[0];
-      if (!doc || typeof doc.html !== 'string') return null;
-      const html = embed ? stripHtmlEnhancements(doc.html) : doc.html;
-      return {
-        contentType: doc.contentType || 'text/html; charset=utf-8',
-        buffer: Buffer.from(html, 'utf8'),
-      };
+      if (doc && typeof doc.html === 'string') {
+        const html = embed ? stripHtmlEnhancements(doc.html) : doc.html;
+        return {
+          contentType: doc.contentType || 'text/html; charset=utf-8',
+          buffer: Buffer.from(html, 'utf8'),
+        };
+      }
     } catch {
-      return null;
+      // fall through to WorkflowRun recovery
     }
+    return this.recoverGeneratedDocumentFromWorkflowRuns(fileName, embed);
   }
 
   async updateGeneratedDocumentBodyInDb(
