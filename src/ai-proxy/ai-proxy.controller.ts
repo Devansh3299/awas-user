@@ -2,6 +2,7 @@ import {
   Controller,
   Get,
   Post,
+  Put,
   Patch,
   Delete,
   Param,
@@ -1538,17 +1539,91 @@ export class AiProxyController {
     res.status(200).send(asset.buffer);
   }
 
+  @Post('generated-documents/publish')
+  async publishGeneratedDocument(@Req() req: Request, @Res() res: Response) {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    if (!body.content || typeof body.content !== 'string') {
+      res.status(400).json({ error: 'content is required' });
+      return;
+    }
+    const published = await this.aiProxyService.publishInteractiveDocumentInDb(body);
+    res.status(200).json(published);
+  }
+
   @Get('generated-documents/:fileName')
-  async getGeneratedDocument(@Param('fileName') fileName: string, @Res() res: Response) {
+  async getGeneratedDocument(
+    @Param('fileName') fileName: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const isEmbed = req.query?.embed === '1';
+    const fromDb = await this.aiProxyService.getGeneratedDocumentFromDb(fileName, isEmbed);
+    if (fromDb) {
+      res.setHeader('Content-Type', fromDb.contentType);
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.status(200).send(fromDb.buffer);
+      return;
+    }
+
+    const embedSuffix = isEmbed ? '?embed=1' : '';
     const asset = await this.aiProxyService.proxyAsset(
-      `/api/generated-documents/${encodeURIComponent(fileName)}`,
+      `/api/generated-documents/${encodeURIComponent(fileName)}${embedSuffix}`,
     );
     if (!asset.buffer) {
+      if (asset.status === 503) {
+        res.setHeader('Retry-After', '2');
+        res.status(503).json({
+          error: 'Document server is starting or temporarily unreachable. Please refresh in a moment.',
+        });
+        return;
+      }
       res.status(asset.status).json({ error: 'Document not found' });
       return;
     }
+    if (!isEmbed && asset.contentType.includes('text/html')) {
+      void this.aiProxyService.saveGeneratedDocumentToDb(
+        fileName,
+        asset.buffer.toString('utf8'),
+        asset.contentType,
+      );
+    }
     res.setHeader('Content-Type', asset.contentType);
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.status(200).send(asset.buffer);
+  }
+
+  @Put('generated-documents/:fileName')
+  async updateGeneratedDocumentPut(
+    @Param('fileName') fileName: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const html = typeof req.body?.html === 'string' ? req.body.html : typeof req.body?.content === 'string' ? req.body.content : '';
+    if (!html) {
+      res.status(400).json({ error: 'html content is required' });
+      return;
+    }
+    const dbUpdated = await this.aiProxyService.updateGeneratedDocumentBodyInDb(fileName, html);
+    const mastraRes = await this.aiProxyService
+      .proxyRequest(req, `/api/generated-documents/${encodeURIComponent(fileName)}`)
+      .catch(() => null);
+    if (dbUpdated) {
+      res.status(200).json({ success: true, ...dbUpdated });
+      return;
+    }
+    if (mastraRes) {
+      res.status(mastraRes.status).json(mastraRes.data);
+      return;
+    }
+    res.status(404).json({ error: 'Document not found' });
+  }
+
+  @Post('generated-documents/:fileName')
+  async updateGeneratedDocumentPost(
+    @Param('fileName') fileName: string,
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    return this.updateGeneratedDocumentPut(fileName, req, res);
   }
 }

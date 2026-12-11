@@ -10,6 +10,10 @@ import { AgentMetadataService, isSystemAgentId } from '../agents/agent-metadata.
 import { WorkflowMetadataService } from '../workflows/workflow-metadata.service';
 import { Request } from 'express';
 import { getMastraBaseUrl } from '../config/mastra.config';
+import {
+  renderInteractiveDocumentHtml,
+  stripHtmlEnhancements,
+} from './generated-document-template';
 
 const WORKFLOW_EXECUTION_SCOPES = [
   'files:read',
@@ -1602,17 +1606,121 @@ export class AiProxyService {
     return { status: response.status, data };
   }
 
+  async saveGeneratedDocumentToDb(
+    fileName: string,
+    html: string,
+    contentType = 'text/html; charset=utf-8',
+  ): Promise<void> {
+    try {
+      await this.prisma.$runCommandRaw({
+        update: 'GeneratedDocument',
+        updates: [
+          {
+            q: { fileName },
+            u: {
+              $set: {
+                fileName,
+                html,
+                contentType,
+                updatedAt: new Date().toISOString(),
+              },
+            },
+            upsert: true,
+          },
+        ],
+      });
+    } catch {
+      // Non-fatal if DB write fails
+    }
+  }
+
+  async getGeneratedDocumentFromDb(
+    fileName: string,
+    embed = false,
+  ): Promise<{ contentType: string; buffer: Buffer } | null> {
+    try {
+      const res: any = await this.prisma.$runCommandRaw({
+        find: 'GeneratedDocument',
+        filter: { fileName },
+        limit: 1,
+      });
+      const doc = res?.cursor?.firstBatch?.[0];
+      if (!doc || typeof doc.html !== 'string') return null;
+      const html = embed ? stripHtmlEnhancements(doc.html) : doc.html;
+      return {
+        contentType: doc.contentType || 'text/html; charset=utf-8',
+        buffer: Buffer.from(html, 'utf8'),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async updateGeneratedDocumentBodyInDb(
+    fileName: string,
+    bodyHtml: string,
+  ): Promise<{ fileName: string; updatedAt: string } | null> {
+    const existing = await this.getGeneratedDocumentFromDb(fileName, false);
+    if (!existing) return null;
+    const raw = existing.buffer.toString('utf8');
+    const startMarker = '<!-- AWAS_DOC_CONTENT_START -->';
+    const endMarker = '<!-- AWAS_DOC_CONTENT_END -->';
+    const sIdx = raw.indexOf(startMarker);
+    const eIdx = raw.indexOf(endMarker);
+    const updated =
+      sIdx !== -1 && eIdx !== -1 && eIdx > sIdx
+        ? raw.slice(0, sIdx + startMarker.length) +
+          `<div id="doc-content" class="doc-content">\n    ${bodyHtml}\n    </div>` +
+          raw.slice(eIdx)
+        : raw;
+    await this.saveGeneratedDocumentToDb(fileName, updated, existing.contentType);
+    return { fileName, updatedAt: new Date().toISOString() };
+  }
+
+  async publishInteractiveDocumentInDb(body: any): Promise<{ fileName: string; documentUrl: string }> {
+    const rawFileName = String(body?.fileName || `document-${Date.now()}.html`).trim();
+    const safeBase = rawFileName.split(/[\\/]/).pop() || `document-${Date.now()}.html`;
+    const fileName = /\.html?$/i.test(safeBase)
+      ? safeBase
+      : `${safeBase.replace(/\.[^/.]+$/, '').toLowerCase().replace(/[^a-z0-9]+/g, '-')}-interactive.html`;
+    const content = typeof body?.content === 'string' ? body.content : '';
+    const html = renderInteractiveDocumentHtml({
+      title: typeof body?.title === 'string' ? body.title : safeBase,
+      projectTitle: typeof body?.projectTitle === 'string' ? body.projectTitle : 'AWAS Deliverable',
+      format: typeof body?.format === 'string' ? body.format : 'markdown',
+      content,
+      modelUsed: typeof body?.modelUsed === 'string' ? body.modelUsed : undefined,
+    });
+    await this.saveGeneratedDocumentToDb(fileName, html, 'text/html; charset=utf-8');
+    return {
+      fileName,
+      documentUrl: `/ai/generated-documents/${encodeURIComponent(fileName)}`,
+    };
+  }
+
   async proxyAsset(
     path: string,
   ): Promise<{ status: number; contentType: string; buffer: Buffer | null }> {
     const url = `${getMastraBaseUrl()}${path}`;
-    const response = await fetch(url);
-    const contentType = response.headers.get('content-type') || 'application/octet-stream';
-    if (!response.ok) {
-      return { status: response.status, contentType, buffer: null };
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+        const contentType = response.headers.get('content-type') || 'application/octet-stream';
+        if (!response.ok) {
+          return { status: response.status, contentType, buffer: null };
+        }
+        const arrBuf = await response.arrayBuffer();
+        return { status: response.status, contentType, buffer: Buffer.from(arrBuf) };
+      } catch {
+        if (attempt < maxAttempts) {
+          await new Promise((resolve) => setTimeout(resolve, attempt * 300));
+          continue;
+        }
+        return { status: 503, contentType: 'application/json', buffer: null };
+      }
     }
-    const arrBuf = await response.arrayBuffer();
-    return { status: response.status, contentType, buffer: Buffer.from(arrBuf) };
+    return { status: 503, contentType: 'application/json', buffer: null };
   }
 
   private mapAiToMastraPath(url: string): string {
