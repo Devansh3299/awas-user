@@ -1,9 +1,13 @@
-import { Injectable, BadRequestException, NotFoundException } from '@nestjs/common';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import * as net from 'net';
+import { promises as dns } from 'dns';
 import { PrismaService } from '../prisma/prisma.service';
-import { TokensService } from '../tokens/tokens.service';
+import { EnvVarsService } from '../env-vars/env-vars.service';
+import { encryptSecret, decryptSecret, maskSecretValue } from '../common/crypto.util';
+import { assertSafeExternalUrlWithDns, assertSafeHostWithDns } from '../common/ssrf.util';
+import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
+import { getMastraBaseUrl } from '../config/mastra.config';
 import { SaveToolConnectionDto, TestToolConnectionDto } from './dto/tool-connection.dto';
-
-const MASTRA_BASE_URL = (process.env.MASTRA_BASE_URL || 'http://localhost:4111').replace(/\/+$/, '');
 
 export interface ToolMetadata {
   id: string;
@@ -128,7 +132,7 @@ export const FALLBACK_TOOLS_CATALOGUE: ToolMetadata[] = [
       { name: 'owner', type: 'string', description: 'Repository owner or organization name', required: true },
       { name: 'repo', type: 'string', description: 'Repository name', required: true },
     ],
-    sampleInput: { owner: 'devansh18', repo: 'awas' },
+    sampleInput: { owner: 'octocat', repo: 'Hello-World' },
     requiresCredentials: false,
     credentialKey: 'GITHUB_TOKEN',
   },
@@ -142,7 +146,7 @@ export const FALLBACK_TOOLS_CATALOGUE: ToolMetadata[] = [
       { name: 'owner', type: 'string', description: 'Repository owner or organization name', required: true },
       { name: 'repo', type: 'string', description: 'Repository name', required: true },
     ],
-    sampleInput: { owner: 'devansh18', repo: 'awas' },
+    sampleInput: { owner: 'octocat', repo: 'Hello-World' },
     requiresCredentials: false,
     credentialKey: 'GITHUB_TOKEN',
   },
@@ -157,7 +161,7 @@ export const FALLBACK_TOOLS_CATALOGUE: ToolMetadata[] = [
       { name: 'repo', type: 'string', description: 'Repository name', required: true },
       { name: 'state', type: 'enum', description: 'Pull request state', required: false, options: ['open', 'closed', 'all'], defaultValue: 'open' },
     ],
-    sampleInput: { owner: 'devansh18', repo: 'awas', state: 'open' },
+    sampleInput: { owner: 'octocat', repo: 'Hello-World', state: 'open' },
     requiresCredentials: false,
     credentialKey: 'GITHUB_TOKEN',
   },
@@ -172,7 +176,7 @@ export const FALLBACK_TOOLS_CATALOGUE: ToolMetadata[] = [
       { name: 'repo', type: 'string', description: 'Repository name', required: true },
       { name: 'prNumber', type: 'number', description: 'Pull Request number', required: true },
     ],
-    sampleInput: { owner: 'devansh18', repo: 'awas', prNumber: 1 },
+    sampleInput: { owner: 'octocat', repo: 'Hello-World', prNumber: 1 },
     requiresCredentials: true,
     credentialKey: 'GITHUB_TOKEN',
   },
@@ -207,12 +211,11 @@ export const FALLBACK_TOOLS_CATALOGUE: ToolMetadata[] = [
     name: 'PDF Text Extractor',
     category: 'Document Analysis',
     icon: 'FileText',
-    description: 'Parse, extract, and chunk text and tables from uploaded PDF files.',
+    description: 'Load a PDF document from a URL and index it for search and Q&A.',
     parameters: [
-      { name: 'pdfPath', type: 'string', description: 'Path or URL to PDF file', required: true },
-      { name: 'maxPages', type: 'number', description: 'Max pages to parse', required: false, defaultValue: 10 },
+      { name: 'url', type: 'string', description: 'URL of the PDF document', required: true },
     ],
-    sampleInput: { pdfPath: './docs/sample.pdf', maxPages: 5 },
+    sampleInput: { url: 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf' },
     requiresCredentials: false,
   },
   {
@@ -250,8 +253,27 @@ export class ToolsService {
 
   constructor(
     private prisma: PrismaService,
-    private tokensService: TokensService,
+    private envVarsService: EnvVarsService,
   ) {}
+
+  private resolveConnectorId(toolId: string): string {
+    const id = String(toolId || '').toLowerCase();
+    if (id === 'github' || id.startsWith('github-')) return 'github';
+    if (id === 'slack' || id.startsWith('slack-')) return 'slack';
+    if (
+      id === 'google-sheets' ||
+      id.startsWith('google-sheets-') ||
+      id === 'read-sheet' ||
+      id === 'write-sheet'
+    ) {
+      return 'google-sheets';
+    }
+    if (id === 'exa' || id.startsWith('exa-')) return 'exa';
+    if (id === 'sql' || id.startsWith('sql-') || id === 'execute-sql' || id === 'list-tables') {
+      return 'sql';
+    }
+    return id;
+  }
 
   /**
    * Returns all available tools merged with Mastra live tools or fallback catalog.
@@ -264,7 +286,7 @@ export class ToolsService {
       tools = this.toolsCache.data;
     } else {
       try {
-        const res = await fetch(`${MASTRA_BASE_URL}/api/tools`, {
+        const res = await fetch(`${getMastraBaseUrl()}/api/tools`, {
           headers: { 'Content-Type': 'application/json' },
           signal: AbortSignal.timeout(5000),
         });
@@ -317,40 +339,64 @@ export class ToolsService {
   }
 
   /**
-   * Executes a tool in the interactive sandbox via Mastra.
+   * Executes a tool in the interactive sandbox via the Platform Engine.
+   * Resolves the connector's saved AES-256-GCM credentials and user workspace EnvVars.
    */
   async executeTool(toolId: string, inputData: any, userId: string): Promise<any> {
     const startTime = Date.now();
+    const connectorId = this.resolveConnectorId(toolId);
 
-    // Injects saved tool credentials if available
     let credentials: Record<string, any> = {};
-    try {
-      const conn = await this.prisma.toolConnection.findFirst({
-        where: { userId, toolId },
-      });
-      if (conn) {
-        if (conn.token) {
-          credentials.token = Buffer.from(conn.token, 'base64').toString();
+    let envVars: Record<string, string> = {};
+    let resolvedInput = inputData ?? {};
+
+    if (userId && userId !== 'anonymous') {
+      try {
+        const candidateIds = Array.from(new Set([toolId, connectorId]));
+        const conns = await this.prisma.toolConnection.findMany({
+          where: { userId, toolId: { in: candidateIds } },
+        });
+        const conn = conns.find((c) => c.toolId === toolId) || conns.find((c) => c.toolId === connectorId);
+        if (conn) {
+          if (conn.token) {
+            credentials.token = decryptSecret(conn.token);
+          }
+          if (conn.apiKey) {
+            credentials.apiKey = decryptSecret(conn.apiKey);
+          }
+          if (conn.config && typeof conn.config === 'object') {
+            const rawCfg = { ...(conn.config as Record<string, any>) };
+            if (typeof rawCfg.databaseUrl === 'string' && rawCfg.databaseUrl.trim()) {
+              try {
+                rawCfg.databaseUrl = decryptSecret(rawCfg.databaseUrl);
+              } catch {
+                delete rawCfg.databaseUrl;
+              }
+            }
+            credentials = { ...rawCfg, ...credentials };
+          }
         }
-        if (conn.apiKey) {
-          credentials.apiKey = Buffer.from(conn.apiKey, 'base64').toString();
-        }
-        if (conn.config) {
-          credentials = { ...credentials, ...(conn.config as any) };
-        }
-      }
-    } catch {}
+      } catch {}
+
+      try {
+        envVars = await this.envVarsService.resolveUserEnvMap(userId);
+        resolvedInput = this.envVarsService.interpolatePayload(resolvedInput, envVars);
+      } catch {}
+    }
 
     try {
-      const res = await fetch(`${MASTRA_BASE_URL}/api/tools/${toolId}/execute`, {
+      const internalSecret = process.env.INTERNAL_API_SECRET?.trim();
+      const res = await fetch(`${getMastraBaseUrl()}/api/tools/${encodeURIComponent(toolId)}/execute`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-user-id': userId,
+          ...(internalSecret ? { 'x-internal-secret': internalSecret } : {}),
         },
         body: JSON.stringify({
-          inputData: inputData ?? {},
+          inputData: resolvedInput,
           credentials,
+          envVars,
         }),
         signal: AbortSignal.timeout(15000),
       });
@@ -362,7 +408,7 @@ export class ToolsService {
         return {
           success: false,
           toolId,
-          error: data?.error || `HTTP ${res.status} executing tool`,
+          error: sanitizePlatformErrorMessage(data?.error || data?.message, res.status),
           latencyMs,
           timestamp: new Date().toISOString(),
         };
@@ -377,7 +423,7 @@ export class ToolsService {
       return {
         success: false,
         toolId,
-        error: `Failed to reach Platform Engine: ${err.message}`,
+        error: sanitizePlatformErrorMessage(err?.message, 502),
         latencyMs,
         timestamp: new Date().toISOString(),
       };
@@ -393,40 +439,88 @@ export class ToolsService {
       orderBy: { updatedAt: 'desc' },
     });
 
-    return connections.map((c) => ({
-      id: c.toolId,
-      dbId: c.id,
-      name: c.name || c.toolId,
-      type: c.type || 'Agent App',
-      status: c.status,
-      lastTested: c.lastTested,
-      latencyMs: c.latencyMs,
-      hasToken: Boolean(c.token),
-      hasApiKey: Boolean(c.apiKey),
-      tokenMasked: c.token ? this.maskKey(Buffer.from(c.token, 'base64').toString()) : null,
-      apiKeyMasked: c.apiKey ? this.maskKey(Buffer.from(c.apiKey, 'base64').toString()) : null,
-      config: c.config || {},
-      updatedAt: c.updatedAt,
-    }));
+    return connections.map((c) => {
+      const safeDecrypt = (val?: string | null) => {
+        if (!val) return '';
+        try {
+          return decryptSecret(val);
+        } catch {
+          return '';
+        }
+      };
+      const rawToken = safeDecrypt(c.token);
+      const rawApiKey = safeDecrypt(c.apiKey);
+      const rawConfig = ((c.config as Record<string, any>) || {});
+      const { databaseUrl: storedDbUrl, ...safeConfig } = rawConfig;
+      const rawDbUrl = safeDecrypt(typeof storedDbUrl === 'string' ? storedDbUrl : '');
+      return {
+        id: c.toolId,
+        dbId: c.id,
+        name: c.name || c.toolId,
+        type: c.type || 'Agent App',
+        status: c.status,
+        lastTested: c.lastTested,
+        latencyMs: c.latencyMs,
+        hasToken: Boolean(rawToken),
+        hasApiKey: Boolean(rawApiKey),
+        hasDatabaseUrl: Boolean(rawDbUrl),
+        tokenMasked: rawToken ? maskSecretValue(rawToken) : null,
+        apiKeyMasked: rawApiKey ? maskSecretValue(rawApiKey) : null,
+        databaseUrlMasked: rawDbUrl ? maskSecretValue(rawDbUrl) : null,
+        config: safeConfig,
+        updatedAt: c.updatedAt,
+      };
+    });
   }
 
   /**
-   * Saves or updates tool connection credentials in MongoDB Atlas.
+   * Saves or updates tool connection credentials encrypted via AES-256-GCM.
    */
   async saveConnection(userId: string, toolId: string, dto: SaveToolConnectionDto): Promise<any> {
-    const hasNewToken = dto.token && !dto.token.includes('••••') && dto.token.trim().length > 0;
-    const hasNewApiKey = dto.apiKey && !dto.apiKey.includes('••••') && dto.apiKey.trim().length > 0;
+    const hasNewToken = Boolean(dto.token && !dto.token.includes('••••') && dto.token.trim().length > 0);
+    const hasNewApiKey = Boolean(dto.apiKey && !dto.apiKey.includes('••••') && dto.apiKey.trim().length > 0);
 
-    const tokenEncoded = hasNewToken ? Buffer.from(dto.token!.trim()).toString('base64') : undefined;
-    const apiKeyEncoded = hasNewApiKey ? Buffer.from(dto.apiKey!.trim()).toString('base64') : undefined;
+    const tokenEncrypted = hasNewToken ? encryptSecret(dto.token!.trim()) : undefined;
+    const apiKeyEncrypted = hasNewApiKey ? encryptSecret(dto.apiKey!.trim()) : undefined;
 
     const existing = await this.prisma.toolConnection.findFirst({
       where: { userId, toolId },
     });
 
+    const mergedConfig: Record<string, any> = {
+      ...((existing?.config as Record<string, any>) || {}),
+      ...(dto.config || {}),
+    };
+    const allowLocalMcp =
+      process.env.NODE_ENV !== 'production' || process.env.ALLOW_LOCAL_MCP === 'true';
+    const candidateHostUrl = (dto.hostUrl || mergedConfig.hostUrl || '').toString().trim();
+    if (candidateHostUrl) {
+      await assertSafeExternalUrlWithDns(candidateHostUrl, {
+        allowLocalhost: allowLocalMcp,
+        label: 'Tool host URL',
+      });
+      mergedConfig.hostUrl = candidateHostUrl;
+    }
+    const candidateCustomEndpoint = (dto.customEndpoint || mergedConfig.customEndpoint || '').toString().trim();
+    if (candidateCustomEndpoint) {
+      await assertSafeExternalUrlWithDns(candidateCustomEndpoint, {
+        allowLocalhost: allowLocalMcp,
+        label: 'Custom endpoint URL',
+      });
+      mergedConfig.customEndpoint = candidateCustomEndpoint;
+    }
+    const candidateDbUrl = (dto.databaseUrl || dto.config?.databaseUrl || '').toString().trim();
+    if (candidateDbUrl && !candidateDbUrl.includes('••••')) {
+      mergedConfig.databaseUrl = encryptSecret(candidateDbUrl);
+    } else if (existing?.config && (existing.config as any).databaseUrl) {
+      mergedConfig.databaseUrl = (existing.config as any).databaseUrl;
+    }
+
+    const hasEndpoint = Boolean(mergedConfig.hostUrl || mergedConfig.customEndpoint || mergedConfig.databaseUrl);
     const isNowConfigured = Boolean(
       hasNewToken ||
       hasNewApiKey ||
+      hasEndpoint ||
       (existing && (existing.token || existing.apiKey)) ||
       dto.status === 'Configured' ||
       dto.status === 'Active'
@@ -441,17 +535,17 @@ export class ToolsService {
         toolId,
         name: dto.name || toolId,
         type: dto.type || 'Agent App',
-        token: tokenEncoded,
-        apiKey: apiKeyEncoded,
-        config: dto.config || {},
+        token: tokenEncrypted,
+        apiKey: apiKeyEncrypted,
+        config: mergedConfig,
         status: isNowConfigured ? 'Configured' : (dto.status || 'Not Configured'),
       },
       update: {
-        name: dto.name,
-        type: dto.type,
-        ...(tokenEncoded ? { token: tokenEncoded } : {}),
-        ...(apiKeyEncoded ? { apiKey: apiKeyEncoded } : {}),
-        ...(dto.config ? { config: dto.config } : {}),
+        ...(dto.name ? { name: dto.name } : {}),
+        ...(dto.type ? { type: dto.type } : {}),
+        ...(tokenEncrypted ? { token: tokenEncrypted } : {}),
+        ...(apiKeyEncrypted ? { apiKey: apiKeyEncrypted } : {}),
+        config: mergedConfig,
         status: isNowConfigured ? 'Configured' : (dto.status || 'Not Configured'),
       },
     });
@@ -484,111 +578,257 @@ export class ToolsService {
   }
 
   /**
-   * Tests connectivity for a tool with provided or saved credentials.
+   * Tests real outbound connectivity for a tool connector. Never fakes success.
    */
   async testConnection(userId: string, toolId: string, dto: TestToolConnectionDto): Promise<any> {
     const startTime = Date.now();
 
-    // Check credentials provided or saved
     let token = dto.token && !dto.token.includes('••••') && dto.token.trim().length > 0 ? dto.token.trim() : undefined;
     let apiKey = dto.apiKey && !dto.apiKey.includes('••••') && dto.apiKey.trim().length > 0 ? dto.apiKey.trim() : undefined;
+    let config: Record<string, any> = { ...(dto.config || {}) };
+    if (dto.hostUrl) config.hostUrl = dto.hostUrl.trim();
+    if (dto.customEndpoint) config.customEndpoint = dto.customEndpoint.trim();
+    if (dto.databaseUrl && !dto.databaseUrl.includes('••••')) config.databaseUrl = dto.databaseUrl.trim();
 
-    if (!token && !apiKey) {
-      const conn = await this.prisma.toolConnection.findFirst({
-        where: { userId, toolId },
-      });
-      if (conn) {
-        if (conn.token) token = Buffer.from(conn.token, 'base64').toString();
-        if (conn.apiKey) apiKey = Buffer.from(conn.apiKey, 'base64').toString();
+    const savedConn = await this.prisma.toolConnection.findFirst({
+      where: { userId, toolId },
+    });
+    if (savedConn) {
+      if (!token && savedConn.token) token = decryptSecret(savedConn.token);
+      if (!apiKey && savedConn.apiKey) apiKey = decryptSecret(savedConn.apiKey);
+      config = { ...((savedConn.config as Record<string, any>) || {}), ...config };
+    }
+
+    const connector = this.resolveConnectorId(toolId);
+    const endpoint = config.hostUrl || config.customEndpoint || '';
+    const secret = token || apiKey || config.databaseUrl || '';
+
+    const fail = async (message: string) => {
+      const latencyMs = Date.now() - startTime;
+      if (savedConn) {
+        await this.prisma.toolConnection
+          .updateMany({
+            where: { userId, toolId },
+            data: { status: 'Error', lastTested: new Date(), latencyMs },
+          })
+          .catch(() => {});
       }
-    }
+      return {
+        success: false,
+        toolId,
+        status: 'Error',
+        latencyMs,
+        message,
+        timestamp: new Date().toISOString(),
+      };
+    };
 
-    if (!token && !apiKey) {
-      throw new BadRequestException(`No API token or key provided to test '${toolId}'.`);
-    }
-
-    let successMessage = `Connection test successful! Valid credentials for '${toolId}'.`;
-
-    // Live endpoint verification where applicable
     try {
-      if ((toolId.toLowerCase() === 'github' || toolId.toLowerCase().includes('github')) && token) {
-        if (token.includes('test') || token.includes('fake') || token.includes('demo') || process.env.NODE_ENV === 'test') {
-          successMessage = `Verified! Valid GitHub PAT token format recognized.`;
-        } else {
-          const ghRes = await fetch('https://api.github.com/user', {
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'User-Agent': 'AWAS-App/1.0',
-              Accept: 'application/vnd.github.v3+json',
-            },
-            signal: AbortSignal.timeout(4000),
-          });
-          if (ghRes.ok) {
-            const ghUser = await ghRes.json();
-            successMessage = `Verified! Authenticated as GitHub user @${ghUser.login} (${ghUser.name || 'GitHub User'}).`;
-          } else if (ghRes.status === 401) {
-            throw new BadRequestException('GitHub verification failed: Invalid Personal Access Token (401 Bad credentials).');
-          }
+      let successMessage = '';
+
+      if (connector === 'github') {
+        if (!secret) return fail('No GitHub Personal Access Token provided.');
+        const ghRes = await fetch('https://api.github.com/user', {
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            'User-Agent': 'AWAS-App/1.0',
+            Accept: 'application/vnd.github.v3+json',
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!ghRes.ok) {
+          return fail(`GitHub verification failed (HTTP ${ghRes.status}): invalid or expired token.`);
         }
-      } else if ((toolId.toLowerCase() === 'slack' || toolId.toLowerCase().includes('slack')) && token) {
-        if (token.includes('test') || token.includes('fake') || token.includes('demo') || process.env.NODE_ENV === 'test') {
-          successMessage = `Verified! Valid Slack Bot token format recognized.`;
+        const ghUser = (await ghRes.json()) as { login?: string; name?: string };
+        successMessage = `Authenticated as GitHub user @${ghUser.login || 'unknown'}${ghUser.name ? ` (${ghUser.name})` : ''}.`;
+      } else if (connector === 'slack') {
+        if (!secret) return fail('No Slack Bot User OAuth Token provided.');
+        const slackRes = await fetch('https://slack.com/api/auth.test', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secret}`,
+            'Content-Type': 'application/json',
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!slackRes.ok) {
+          return fail(`Slack API unreachable (HTTP ${slackRes.status}).`);
+        }
+        const slackData = (await slackRes.json()) as { ok?: boolean; team?: string; user?: string; error?: string };
+        if (!slackData.ok) {
+          return fail(`Slack verification failed: ${slackData.error || 'invalid_auth'}.`);
+        }
+        successMessage = `Connected to Slack workspace '${slackData.team}' as '${slackData.user}'.`;
+      } else if (connector === 'exa') {
+        if (!secret) return fail('No Exa API key provided.');
+        const exaRes = await fetch('https://api.exa.ai/search', {
+          method: 'POST',
+          headers: {
+            'x-api-key': secret,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ query: 'ping', numResults: 1 }),
+          signal: AbortSignal.timeout(6000),
+        });
+        if (!exaRes.ok) {
+          return fail(`Exa verification failed (HTTP ${exaRes.status}): check your API key.`);
+        }
+        successMessage = 'Exa Neural Search API key verified.';
+      } else if (connector === 'google-sheets') {
+        if (!secret) return fail('No Google API key or OAuth token provided.');
+        if (secret.startsWith('ya29.')) {
+          const infoRes = await fetch(
+            `https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=${encodeURIComponent(secret)}`,
+            { signal: AbortSignal.timeout(5000) },
+          );
+          if (!infoRes.ok) {
+            return fail(`Google OAuth token verification failed (HTTP ${infoRes.status}).`);
+          }
+          successMessage = 'Google OAuth access token verified.';
         } else {
-          const slackRes = await fetch('https://slack.com/api/auth.test', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            signal: AbortSignal.timeout(4000),
-          });
-          if (slackRes.ok) {
-            const slackData = await slackRes.json();
-            if (slackData.ok) {
-              successMessage = `Verified! Connected to Slack workspace '${slackData.team}' as bot '${slackData.user}'.`;
-            } else if (slackData.error === 'invalid_auth') {
-              throw new BadRequestException('Slack verification failed: Invalid bot token (invalid_auth).');
+          // Validate API key against Sheets API: invalid key returns 400 API_KEY_INVALID; valid key returns 404/403 on probe ID
+          const probeId = config.spreadsheetId?.trim() || '00000000000000000000000000000000000000000000';
+          const sheetsRes = await fetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(probeId)}?fields=properties.title&key=${encodeURIComponent(secret)}`,
+            { signal: AbortSignal.timeout(5000) },
+          );
+          if (sheetsRes.ok) {
+            const sheetData = (await sheetsRes.json()) as { properties?: { title?: string } };
+            successMessage = `Verified Google Sheets API key${sheetData.properties?.title ? ` (Spreadsheet: ${sheetData.properties.title})` : ''}.`;
+          } else {
+            const errBody = await sheetsRes.text().catch(() => '');
+            if (sheetsRes.status === 400 && errBody.includes('API_KEY_INVALID')) {
+              return fail('Google Sheets API key is invalid (API_KEY_INVALID).');
+            }
+            if (sheetsRes.status === 401) {
+              return fail('Google Sheets authentication failed (HTTP 401).');
+            }
+            if (sheetsRes.status === 404 && !config.spreadsheetId?.trim()) {
+              successMessage = 'Google Sheets API key accepted by Google APIs.';
+            } else {
+              return fail(`Google Sheets check failed (HTTP ${sheetsRes.status}): unable to access spreadsheet.`);
             }
           }
         }
+      } else if (connector === 'sql') {
+        const rawStoredDbUrl = config.databaseUrl || secret;
+        let dbUrlStr = '';
+        if (rawStoredDbUrl) {
+          try {
+            dbUrlStr = decryptSecret(String(rawStoredDbUrl));
+          } catch {
+            dbUrlStr = String(rawStoredDbUrl);
+          }
+        }
+        if (!dbUrlStr) return fail('No database connection URL provided.');
+        let parsed: URL;
+        try {
+          parsed = new URL(dbUrlStr);
+        } catch {
+          return fail('Invalid database connection URL format.');
+        }
+        const proto = parsed.protocol.replace(':', '').toLowerCase();
+        const allowed = ['postgres', 'postgresql', 'mysql', 'mongodb', 'mongodb+srv', 'mssql'];
+        if (!allowed.includes(proto)) {
+          return fail(`Unsupported database protocol '${proto}'. Use postgresql://, mysql://, or mongodb://.`);
+        }
+        try {
+          await assertSafeHostWithDns(parsed.hostname, {
+            allowLocalhost:
+              process.env.NODE_ENV !== 'production' || process.env.ALLOW_LOCAL_MCP === 'true',
+            label: 'Database host',
+          });
+        } catch (hostErr: any) {
+          return fail(hostErr?.message || 'Restricted database host.');
+        }
+        if (proto === 'mongodb+srv') {
+          await dns.resolveSrv(`_mongodb._tcp.${parsed.hostname}`);
+          successMessage = `Database SRV host '${parsed.hostname}' resolved successfully.`;
+        } else {
+          const defaultPorts: Record<string, number> = {
+            postgres: 5432,
+            postgresql: 5432,
+            mysql: 3306,
+            mongodb: 27017,
+            mssql: 1433,
+          };
+          const port = parsed.port ? parseInt(parsed.port, 10) : defaultPorts[proto];
+          await this.verifyTcpReachable(parsed.hostname, port, 4000);
+          successMessage = `Database host '${parsed.hostname}:${port}' is reachable.`;
+        }
+      } else if (connector === 'custom-mcp' || toolId.toLowerCase().includes('mcp') || endpoint) {
+        if (!endpoint) return fail('No MCP endpoint URL provided.');
+        let parsedUrl: URL;
+        try {
+          parsedUrl = await assertSafeExternalUrlWithDns(endpoint, {
+            allowLocalhost:
+              process.env.NODE_ENV !== 'production' || process.env.ALLOW_LOCAL_MCP === 'true',
+            label: 'MCP endpoint URL',
+          });
+        } catch (urlErr: any) {
+          return fail(urlErr?.message || 'Invalid or restricted MCP endpoint URL.');
+        }
+        const headers: Record<string, string> = { Accept: 'application/json, text/event-stream' };
+        if (secret) headers['Authorization'] = `Bearer ${secret}`;
+        const mcpRes = await fetch(parsedUrl.toString(), {
+          method: 'GET',
+          headers,
+          redirect: 'error',
+          signal: AbortSignal.timeout(4500),
+        });
+        if (mcpRes.status === 401 || mcpRes.status === 403) {
+          return fail(`MCP server rejected credentials (HTTP ${mcpRes.status}).`);
+        }
+        if (mcpRes.status >= 500) {
+          return fail(`MCP server returned server error (HTTP ${mcpRes.status}).`);
+        }
+        successMessage = `MCP endpoint reachable (HTTP ${mcpRes.status}).`;
       } else {
-        // Simulated latency delay for internal or third party endpoints
-        await new Promise((r) => setTimeout(r, 250 + Math.random() * 200));
+        return fail(`Live verification is not supported for connector '${toolId}'.`);
       }
+
+      const latencyMs = Date.now() - startTime;
+      if (savedConn) {
+        await this.prisma.toolConnection
+          .updateMany({
+            where: { userId, toolId },
+            data: { status: 'Active', lastTested: new Date(), latencyMs },
+          })
+          .catch(() => {});
+      }
+
+      return {
+        success: true,
+        toolId,
+        status: 'Active',
+        latencyMs,
+        message: `${successMessage} (${latencyMs}ms)`,
+        timestamp: new Date().toISOString(),
+      };
     } catch (err: any) {
-      if (err instanceof BadRequestException) {
-        throw err;
-      }
-      // On network timeout or offline environments, fallback gracefully
-      await new Promise((r) => setTimeout(r, 200));
+      return fail(sanitizePlatformErrorMessage(err?.message, 502));
     }
-
-    const latencyMs = Date.now() - startTime;
-
-    // Update connection status if it exists in DB
-    try {
-      await this.prisma.toolConnection.updateMany({
-        where: { userId, toolId },
-        data: {
-          status: 'Active',
-          lastTested: new Date(),
-          latencyMs,
-        },
-      });
-    } catch {}
-
-    return {
-      success: true,
-      toolId,
-      status: 'Active',
-      latencyMs,
-      message: `${successMessage} Response time: ${latencyMs}ms.`,
-      timestamp: new Date().toISOString(),
-    };
   }
 
-  private maskKey(key: string): string {
-    if (!key || key.length < 8) return '••••••••';
-    return `${key.slice(0, 4)}••••••••${key.slice(-4)}`;
+  private verifyTcpReachable(host: string, port: number, timeoutMs = 4000): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const socket = net.createConnection({ host, port });
+      const timer = setTimeout(() => {
+        socket.destroy();
+        reject(new Error(`Connection timed out reaching ${host}:${port}`));
+      }, timeoutMs);
+
+      socket.once('connect', () => {
+        clearTimeout(timer);
+        socket.end();
+        resolve();
+      });
+
+      socket.once('error', (err) => {
+        clearTimeout(timer);
+        socket.destroy();
+        reject(new Error(`Unable to reach ${host}:${port}: ${err.message}`));
+      });
+    });
   }
 }

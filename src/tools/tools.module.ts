@@ -2,10 +2,10 @@ import { Module } from '@nestjs/common';
 import { ToolsController } from './tools.controller';
 import { ToolsService } from './tools.service';
 import { PrismaModule } from '../prisma/prisma.module';
-import { TokensModule } from '../tokens/tokens.module';
+import { EnvVarsModule } from '../env-vars/env-vars.module';
 
 @Module({
-  imports: [PrismaModule, TokensModule],
+  imports: [PrismaModule, EnvVarsModule],
   controllers: [ToolsController],
   providers: [ToolsService],
   exports: [ToolsService],

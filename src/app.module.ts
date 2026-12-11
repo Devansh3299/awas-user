@@ -15,6 +15,10 @@ import { ToolsModule } from './tools/tools.module';
 import { AutomationsModule } from './automations/automations.module';
 import { MarketplaceModule } from './marketplace/marketplace.module';
 import { ChatModule } from './chat/chat.module';
+import { EnvVarsModule } from './env-vars/env-vars.module';
+import { UsageModule } from './usage/usage.module';
+import { BillingModule } from './billing/billing.module';
+import { ResourcesModule } from './resources/resources.module';
 
 @Module({
   imports: [
@@ -32,6 +36,10 @@ import { ChatModule } from './chat/chat.module';
     AutomationsModule,
     MarketplaceModule,
     ChatModule,
+    EnvVarsModule,
+    UsageModule,
+    BillingModule,
+    ResourcesModule,
   ],
   controllers: [AppController],
   providers: [AppService],

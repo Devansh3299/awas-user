@@ -84,6 +84,24 @@ export class ChatController {
   }
 
   /**
+   * Persist thumbs-up / thumbs-down feedback on an individual chat message.
+   */
+  @Patch('threads/:threadId/messages/:messageId/feedback')
+  updateMessageFeedback(
+    @Request() req: any,
+    @Param('threadId') threadId: string,
+    @Param('messageId') messageId: string,
+    @Body() body: { feedback?: string | null },
+  ) {
+    return this.chatService.updateMessageFeedback(
+      req.user.id,
+      threadId,
+      messageId,
+      body?.feedback ?? null,
+    );
+  }
+
+  /**
    * Clear all messages in a thread.
    */
   @Delete('threads/:threadId/messages')

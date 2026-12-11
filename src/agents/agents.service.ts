@@ -1,7 +1,7 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { CreateAgentDto } from './dto/create-agent.dto';
 import { UpdateAgentDto } from './dto/update-agent.dto';
-import { AgentMetadataService } from './agent-metadata.service';
+import { AgentMetadataService, isSystemAgentId } from './agent-metadata.service';
 import { getMastraBaseUrl } from '../config/mastra.config';
 
 function slugifyAgentId(name: string): string {
@@ -13,23 +13,69 @@ function slugifyAgentId(name: string): string {
   return `custom-${base || 'agent'}-${Date.now()}`;
 }
 
+function getInternalEngineHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const secret = process.env.INTERNAL_API_SECRET?.trim();
+  if (secret) {
+    headers['x-internal-secret'] = secret;
+  }
+  return headers;
+}
+
 function resolveStoredModelSpec(modelId = 'google/gemma-4-12b-qat') {
   const raw = String(modelId || 'google/gemma-4-12b-qat').trim();
-  if (raw === 'local-hardware' || raw.includes('gemma')) {
-    return { provider: 'lm-studio', name: raw === 'local-hardware' ? 'google/gemma-4-12b-qat' : raw };
+  const lower = raw.toLowerCase();
+  if (
+    lower === 'local-hardware' ||
+    lower.includes('gemma-3') ||
+    lower.includes('gemma-4') ||
+    lower.startsWith('google/gemma')
+  ) {
+    return { provider: 'lm-studio', name: lower === 'local-hardware' ? 'google/gemma-4-12b-qat' : raw };
   }
-  if (raw.startsWith('google/') || raw.startsWith('gemini')) {
-    return { provider: 'google', name: raw.replace(/^google\//, '') };
+  if (lower.startsWith('google/') || lower.startsWith('gemini')) {
+    return { provider: 'google', name: raw.replace(/^google\//i, '') };
   }
-  if (raw.startsWith('llama') || raw.includes('gpt-oss')) {
-    return { provider: 'groq', name: raw };
+  if (
+    lower.startsWith('mistral') ||
+    lower.startsWith('codestral') ||
+    lower.startsWith('ministral') ||
+    lower.startsWith('pixtral') ||
+    lower.startsWith('open-mistral')
+  ) {
+    return { provider: 'mistral', name: raw.replace(/^mistral\//i, '') };
   }
-  if (raw.startsWith('gpt-') || raw.startsWith('o1') || raw.startsWith('o3') || raw.startsWith('o4')) {
-    return { provider: 'openai', name: raw };
+  if (
+    lower.startsWith('groq/') ||
+    lower.startsWith('llama-3') ||
+    lower.startsWith('llama3-') ||
+    lower.startsWith('mixtral') ||
+    lower.startsWith('gemma2-9b') ||
+    lower.includes('gpt-oss')
+  ) {
+    return { provider: 'groq', name: raw.replace(/^groq\//i, '') };
+  }
+  if (
+    lower.startsWith('openai/') ||
+    lower.startsWith('gpt-') ||
+    lower.startsWith('o1') ||
+    lower.startsWith('o3') ||
+    lower.startsWith('o4')
+  ) {
+    return { provider: 'openai', name: raw.replace(/^openai\//i, '') };
+  }
+  if (
+    lower.startsWith('ollama/') ||
+    lower.startsWith('llama3.2') ||
+    lower.startsWith('llama3.1') ||
+    lower.startsWith('phi3') ||
+    lower.startsWith('codellama') ||
+    lower.startsWith('deepseek-coder')
+  ) {
+    return { provider: 'ollama', name: raw.replace(/^ollama\//i, '') };
   }
   if (raw.includes('/')) {
-    const [prov, ...rest] = raw.split('/');
-    return { provider: prov, name: rest.join('/') };
+    return { provider: 'lm-studio', name: raw };
   }
   return { provider: 'openai', name: raw };
 }
@@ -41,6 +87,9 @@ export class AgentsService {
   async create(createAgentDto: CreateAgentDto, userId: string) {
     const schema = (createAgentDto.schema ?? {}) as Record<string, any>;
     const mastraAgentId = createAgentDto.mastraId?.trim() || slugifyAgentId(createAgentDto.name);
+    if (isSystemAgentId(mastraAgentId)) {
+      throw new BadRequestException('Cannot create an agent with a reserved system identifier.');
+    }
     const instructions =
       schema.instructions ||
       schema.systemPrompt ||
@@ -57,6 +106,9 @@ export class AgentsService {
     }
 
     const identity = await this.metadata.resolveUserIdentity(userId);
+
+    // 0. Guard against overwriting another user's existing agent on ID collision
+    await this.metadata.assertOwnership(mastraAgentId, userId, false);
 
     // 1. Persist in Mastra stored agents & dynamic runtime
     await this.createInMastra({
@@ -244,10 +296,11 @@ export class AgentsService {
           ...(Object.keys(payload.toolsRecord).length > 0 ? { tools: payload.toolsRecord } : {}),
           metadata: payload.metadata,
         }),
+        signal: AbortSignal.timeout(15_000),
       }),
       fetch(`${baseUrl}/internal/agents/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getInternalEngineHeaders(),
         body: JSON.stringify({
           id: payload.id,
           name: payload.name,
@@ -256,6 +309,7 @@ export class AgentsService {
           modelId: payload.modelId,
           tools: payload.tools,
         }),
+        signal: AbortSignal.timeout(15_000),
       }),
     ]);
   }
@@ -287,10 +341,11 @@ export class AgentsService {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(storedPatch),
+        signal: AbortSignal.timeout(15_000),
       }),
       fetch(`${baseUrl}/internal/agents/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getInternalEngineHeaders(),
         body: JSON.stringify({
           id: mastraAgentId,
           name: payload.name,
@@ -299,6 +354,7 @@ export class AgentsService {
           modelId: payload.modelId,
           tools: payload.tools,
         }),
+        signal: AbortSignal.timeout(15_000),
       }),
     ]);
   }
@@ -308,9 +364,12 @@ export class AgentsService {
     await Promise.allSettled([
       fetch(`${baseUrl}/api/stored/agents/${encodeURIComponent(mastraAgentId)}`, {
         method: 'DELETE',
+        signal: AbortSignal.timeout(15_000),
       }),
       fetch(`${baseUrl}/internal/agents/${encodeURIComponent(mastraAgentId)}`, {
         method: 'DELETE',
+        headers: getInternalEngineHeaders(),
+        signal: AbortSignal.timeout(15_000),
       }),
     ]);
   }

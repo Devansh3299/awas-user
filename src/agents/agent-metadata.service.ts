@@ -208,7 +208,6 @@ export class AgentMetadataService {
           a.name?.toLowerCase().includes(q) ||
           a.description?.toLowerCase().includes(q) ||
           a.owner?.name?.toLowerCase().includes(q) ||
-          a.owner?.email?.toLowerCase().includes(q) ||
           a.mastraAgentId?.toLowerCase().includes(q),
       );
     }
@@ -239,12 +238,20 @@ export class AgentMetadataService {
   }
 
   async assertAccess(idOrMastraId: string, userId?: string) {
+    if (!userId || !isValidObjectId(userId)) {
+      throw new UnauthorizedException('Authentication required to access agents.');
+    }
+
     if (isSystemAgentId(idOrMastraId)) {
       return { allowed: true, record: null, isOwner: false, isInstalled: false };
     }
 
     const record = await this.findByMastraIdOrId(idOrMastraId);
     if (!record) {
+      // Never allow blind access to another user's unregistered custom agent
+      if (/^custom-/i.test(String(idOrMastraId || '').trim())) {
+        throw new ForbiddenException('You do not have permission to access this private agent.');
+      }
       return { allowed: true, record: null, isOwner: false, isInstalled: false };
     }
 
@@ -322,7 +329,7 @@ export class AgentMetadataService {
   }
 
   async deleteAgentMetadata(idOrMastraId: string, userId: string) {
-    const record = await this.assertOwnership(idOrMastraId, userId, false);
+    const record = await this.assertOwnership(idOrMastraId, userId, true);
     if (!record) return null;
 
     await this.prisma.agent.delete({ where: { id: record.id } });
@@ -406,6 +413,22 @@ export class AgentMetadataService {
       throw new ForbiddenException('This agent is not published in the Marketplace.');
     }
 
+    // Enforce paid Marketplace paywall even if /agents/:id/install is called directly
+    if (!isOwner) {
+      const priceNum = parseFloat(String(record.price || '').replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(priceNum) && priceNum > 0) {
+        const purchase = await this.prisma.marketplacePurchase.findUnique({
+          where: { userId_itemId: { userId: String(userId), itemId: record.mastraAgentId } },
+          select: { id: true },
+        });
+        if (!purchase) {
+          throw new ForbiddenException(
+            'This is a paid Marketplace agent. Please complete checkout before installing.',
+          );
+        }
+      }
+    }
+
     const existingList = Array.isArray(record.installedBy) ? record.installedBy : [];
     const alreadyInstalled = existingList.some((entry) => String(entry.userId) === String(userId));
 
@@ -442,6 +465,11 @@ export class AgentMetadataService {
     }
 
     const existingList = Array.isArray(record.installedBy) ? record.installedBy : [];
+    const wasInstalled = existingList.some((entry) => String(entry.userId) === String(userId));
+    if (!wasInstalled) {
+      throw new NotFoundException(`Agent "${idOrMastraId}" is not installed in your workspace.`);
+    }
+
     const filtered = existingList.filter((entry) => String(entry.userId) !== String(userId));
 
     const updated = await this.prisma.agent.update({
@@ -453,7 +481,11 @@ export class AgentMetadataService {
       },
     });
 
-    return { success: true, mastraAgentId: record.mastraAgentId, agent: updated };
+    return {
+      success: true,
+      mastraAgentId: record.mastraAgentId,
+      agent: this.formatAgentSummary(updated, userId),
+    };
   }
 
   formatAgentSummary(dbAgent: any, currentUserId?: string | null) {
@@ -586,7 +618,7 @@ export class AgentMetadataService {
       organizationId: dbAgent?.organizationId ? String(dbAgent.organizationId) : null,
       owner: {
         name: ownerName,
-        email: ownerEmail,
+        ...(isOwner ? { email: ownerEmail } : {}),
       },
       username: ownerName,
       isOwner,
@@ -595,12 +627,15 @@ export class AgentMetadataService {
       isPublishedToMarketplace: Boolean(dbAgent?.isPublished),
       publishedAt: dbAgent?.publishedAt || null,
       lastPublishedAt: dbAgent?.lastPublishedAt || null,
-      installedBy: installedBy.map((r: any) => ({
-        userId: String(r.userId),
-        userName: r.userName || '',
-        userEmail: r.userEmail || '',
-        installedAt: r.installedAt,
-      })),
+      ...(isOwner
+        ? {
+            installedBy: installedBy.map((r: any) => ({
+              userId: String(r.userId),
+              userName: r.userName || '',
+              installedAt: r.installedAt,
+            })),
+          }
+        : {}),
       installedCount: installedBy.length,
       clonedFrom: dbAgent?.clonedFrom || null,
       source: dbAgent?.source || 'repository',

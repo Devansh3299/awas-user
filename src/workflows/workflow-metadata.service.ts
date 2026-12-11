@@ -202,7 +202,6 @@ export class WorkflowMetadataService {
           w.name?.toLowerCase().includes(q) ||
           w.description?.toLowerCase().includes(q) ||
           w.owner?.name?.toLowerCase().includes(q) ||
-          w.owner?.email?.toLowerCase().includes(q) ||
           w.workflowId?.toLowerCase().includes(q) ||
           w.mastraWorkflowId?.toLowerCase().includes(q),
       );
@@ -235,8 +234,15 @@ export class WorkflowMetadataService {
   }
 
   async assertAccess(idOrWorkflowId: string, userId?: string) {
+    if (!userId || !isValidObjectId(userId)) {
+      throw new UnauthorizedException('Authentication required to access workflows.');
+    }
+
     const record = await this.findByWorkflowIdOrMastraId(idOrWorkflowId);
     if (!record) {
+      if (/^(wf-|custom-)/i.test(String(idOrWorkflowId || '').trim())) {
+        throw new ForbiddenException('You do not have permission to access this private workflow.');
+      }
       return { allowed: true, record: null, isOwner: false, isInstalled: false };
     }
 
@@ -511,11 +517,19 @@ export class WorkflowMetadataService {
 
     const lowerSet = new Set(identifiers.map((s) => s.toLowerCase()));
     const allAgents = await this.prisma.agent.findMany({
+      where: {
+        OR: [
+          { mastraAgentId: { in: identifiers } },
+          { name: { in: identifiers } },
+        ],
+      },
       select: {
         id: true,
         mastraAgentId: true,
         name: true,
         ownerId: true,
+        isPublished: true,
+        price: true,
         installedBy: true,
       },
     });
@@ -529,12 +543,13 @@ export class WorkflowMetadataService {
       matched.flatMap((a) => [a.mastraAgentId?.toLowerCase(), a.name?.toLowerCase()].filter(Boolean)),
     );
 
-    // Dynamically auto-register any Mastra runtime agents referenced by the workflow that aren't in MongoDB yet
+    // Dynamically auto-register any runtime agents referenced by the workflow that aren't in DB yet
     const missingIds = identifiers.filter((id) => !matchedLower.has(id.toLowerCase()));
     if (missingIds.length > 0) {
       try {
         const res = await fetch(`${getMastraBaseUrl()}/api/agents`, {
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(8000),
         });
         if (res.ok) {
           const raw = await res.json();
@@ -563,7 +578,7 @@ export class WorkflowMetadataService {
                   schema: {
                     instructions: rt.instructions || '',
                     systemPrompt: rt.instructions || '',
-                    modelId: rt.modelId || 'google/gemini-3.5-flash',
+                    modelId: rt.modelId || 'google/gemini-2.5-flash',
                     provider: rt.provider || 'google',
                     source: 'mastra',
                   },
@@ -596,9 +611,19 @@ export class WorkflowMetadataService {
       }
     }
 
+    const wfOwnerId = this.getEffectiveOwnerId(record);
     for (const agent of matched) {
       if (agent.ownerId && String(agent.ownerId) === String(installer.ownerId)) {
         continue;
+      }
+      // Security: never auto-install private third-party agents or paid agents via workflow references
+      const agentPrice = parseFloat(String(agent.price || '').replace(/[^0-9.]/g, ''));
+      const isPaidAgent = Number.isFinite(agentPrice) && agentPrice > 0;
+      const isOwnedByWorkflowOwner = Boolean(wfOwnerId && agent.ownerId && String(agent.ownerId) === String(wfOwnerId));
+      if (!agent.isPublished || isPaidAgent) {
+        if (!isOwnedByWorkflowOwner || !record.isPublished || isPaidAgent) {
+          continue;
+        }
       }
       const existingInstalls = Array.isArray(agent.installedBy) ? agent.installedBy : [];
       if (existingInstalls.some((e) => String(e.userId) === String(installer.ownerId))) {
@@ -636,6 +661,22 @@ export class WorkflowMetadataService {
     const isOwner = Boolean(effectiveOwnerId && effectiveOwnerId === String(userId));
     if (!record.isPublished && !isOwner) {
       throw new ForbiddenException('This workflow is not published in the Marketplace.');
+    }
+
+    // Enforce paid Marketplace paywall even if /workflows/:id/install is called directly
+    if (!isOwner) {
+      const priceNum = parseFloat(String(record.price || '').replace(/[^0-9.]/g, ''));
+      if (Number.isFinite(priceNum) && priceNum > 0) {
+        const purchase = await this.prisma.marketplacePurchase.findUnique({
+          where: { userId_itemId: { userId: String(userId), itemId: record.workflowId } },
+          select: { id: true },
+        });
+        if (!purchase) {
+          throw new ForbiddenException(
+            'This is a paid Marketplace workflow. Please complete checkout before installing.',
+          );
+        }
+      }
     }
 
     const installer = await this.resolveUserIdentity(userId);
@@ -677,6 +718,11 @@ export class WorkflowMetadataService {
     }
 
     const existingList = Array.isArray(record.installedBy) ? record.installedBy : [];
+    const wasInstalled = existingList.some((entry) => String(entry.userId) === String(userId));
+    if (!wasInstalled) {
+      throw new NotFoundException(`Workflow "${idOrWorkflowId}" is not installed in your workspace.`);
+    }
+
     const filtered = existingList.filter((entry) => String(entry.userId) !== String(userId));
 
     const updated = await this.prisma.workflow.update({
@@ -692,7 +738,7 @@ export class WorkflowMetadataService {
       success: true,
       workflowId: record.workflowId,
       mastraWorkflowId: record.mastraWorkflowId,
-      workflow: updated,
+      workflow: this.formatWorkflowView(updated, null, userId),
     };
   }
 
@@ -792,7 +838,7 @@ export class WorkflowMetadataService {
       organizationId: dbWorkflow?.organizationId ? String(dbWorkflow.organizationId) : null,
       owner: {
         name: ownerName,
-        email: ownerEmail,
+        ...(isOwner ? { email: ownerEmail } : {}),
       },
       username: ownerName,
       isOwner,
@@ -801,12 +847,15 @@ export class WorkflowMetadataService {
       isPublishedToMarketplace: Boolean(dbWorkflow?.isPublished),
       publishedAt: dbWorkflow?.publishedAt || null,
       lastPublishedAt: dbWorkflow?.lastPublishedAt || null,
-      installedBy: installedBy.map((r: any) => ({
-        userId: String(r.userId),
-        userName: r.userName || '',
-        userEmail: r.userEmail || '',
-        installedAt: r.installedAt,
-      })),
+      ...(isOwner
+        ? {
+            installedBy: installedBy.map((r: any) => ({
+              userId: String(r.userId),
+              userName: r.userName || '',
+              installedAt: r.installedAt,
+            })),
+          }
+        : {}),
       installedCount: installedBy.length,
       clonedFrom: dbWorkflow?.clonedFrom || null,
       source: dbWorkflow?.source || (dbWorkflow?.mastraWorkflowId ? 'mastra' : 'studio'),

@@ -14,8 +14,9 @@ import {
 import { AutomationsService } from './automations.service';
 import { CreateAutomationDto } from './dto/create-automation.dto';
 import { UpdateAutomationDto } from './dto/update-automation.dto';
-import { TriggerAutomationDto } from './dto/trigger-automation.dto';
+import { TriggerAutomationDto, RecordAutomationRunDto } from './dto/trigger-automation.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { RateLimit, RateLimitGuard } from '../common/rate-limit.guard';
 
 @Controller('automations')
 export class AutomationsController {
@@ -24,16 +25,17 @@ export class AutomationsController {
   /**
    * Public webhook trigger endpoint for external systems (GitHub, Slack, Zapier, scripts)
    */
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ windowMs: 60_000, max: 60, keyPrefix: 'automations:webhook' })
   @Post('webhook/:slugOrId')
   handleWebhook(
     @Param('slugOrId') slugOrId: string,
     @Headers('x-webhook-secret') secretHeader?: string,
-    @Query('secret') secretQuery?: string,
     @Body() body?: any,
   ) {
     return this.automationsService.handleWebhook(
       slugOrId,
-      secretHeader || secretQuery,
+      secretHeader,
       body,
     );
   }
@@ -62,9 +64,11 @@ export class AutomationsController {
   @Get('runs/all')
   @UseGuards(JwtAuthGuard)
   getAllRuns(@Request() req: any, @Query('limit') limit?: string) {
+    const parsed = limit ? parseInt(limit, 10) : 100;
+    const safeLimit = Number.isFinite(parsed) ? Math.min(Math.max(parsed, 1), 200) : 100;
     return this.automationsService.getAllRuns(
       req.user.id,
-      limit ? parseInt(limit, 10) : 100,
+      safeLimit,
     );
   }
 
@@ -146,5 +150,27 @@ export class AutomationsController {
   @UseGuards(JwtAuthGuard)
   getRuns(@Param('id') id: string, @Request() req: any) {
     return this.automationsService.getRuns(id, req.user.id);
+  }
+
+  /**
+   * Persist a client-streamed Studio execution run into MongoDB
+   */
+  @Post(':id/runs')
+  @UseGuards(JwtAuthGuard)
+  recordRun(
+    @Param('id') id: string,
+    @Body() dto: RecordAutomationRunDto,
+    @Request() req: any,
+  ) {
+    return this.automationsService.recordRun(id, req.user.id, dto);
+  }
+
+  /**
+   * Resolve target workflow/agent input schema for an automation
+   */
+  @Get(':id/schema')
+  @UseGuards(JwtAuthGuard)
+  getTargetSchema(@Param('id') id: string, @Request() req: any) {
+    return this.automationsService.getTargetSchema(id, req.user.id);
   }
 }

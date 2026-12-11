@@ -9,16 +9,23 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AiProxyService } from '../ai-proxy/ai-proxy.service';
+import { EnvVarsService } from '../env-vars/env-vars.service';
+import { UsageService } from '../usage/usage.service';
 import { CreateAutomationDto } from './dto/create-automation.dto';
 import { UpdateAutomationDto } from './dto/update-automation.dto';
-import { TriggerAutomationDto } from './dto/trigger-automation.dto';
+import { TriggerAutomationDto, RecordAutomationRunDto } from './dto/trigger-automation.dto';
+import { computeNextCronDate } from './cron.util';
+import { isValidObjectId } from '../common/object-id.util';
+import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
 import * as crypto from 'crypto';
+
+export { computeNextCronDate };
 
 const SEED_TEMPLATES = [
   {
     name: 'Lead Enrichment Pipeline',
-    description: 'Automatically enrich incoming leads with company intelligence, executive info, and assign to sales reps.',
-    status: 'Active',
+    description: 'Enrich incoming leads with company intelligence and executive contacts via webhook payload.',
+    status: 'Draft',
     trigger: 'Webhook',
     cron: null,
     scheduleLabel: 'On Webhook Event',
@@ -27,16 +34,16 @@ const SEED_TEMPLATES = [
     targetId: 'deep-search-workflow',
     inputPayload: { query: 'Analyze incoming lead company website and executive contacts' },
     executionMode: 'cloud',
-    runs: 1482,
-    successRuns: 1455,
-    failedRuns: 27,
-    successRate: 98.2,
-    lastRun: '2 min ago',
+    runs: 0,
+    successRuns: 0,
+    failedRuns: 0,
+    successRate: 0,
+    lastRun: 'Never',
   },
   {
     name: 'Support Ticket Triage',
     description: 'Classify and route customer feedback and tickets to the appropriate team using AI agents.',
-    status: 'Active',
+    status: 'Draft',
     trigger: 'Schedule',
     cron: '*/15 * * * *',
     scheduleLabel: 'Every 15 minutes',
@@ -45,52 +52,16 @@ const SEED_TEMPLATES = [
     targetId: 'customer-feedback-workflow',
     inputPayload: { feedback: 'High priority customer ticket triage and sentiment categorization' },
     executionMode: 'cloud',
-    runs: 893,
-    successRuns: 888,
-    failedRuns: 5,
-    successRate: 99.5,
-    lastRun: '15 min ago',
-  },
-  {
-    name: 'Invoice Processing & Ledger Entry',
-    description: 'Extract and validate tabular CSV and invoice fields, then sync records to accounting database.',
-    status: 'Paused',
-    trigger: 'Email',
-    cron: null,
-    scheduleLabel: 'On Inbound Email',
-    timezone: 'UTC',
-    targetType: 'workflow',
-    targetId: 'csv-questions-workflow',
-    inputPayload: { query: 'Extract invoice line items, calculate totals, and check tax accuracy' },
-    executionMode: 'local',
-    runs: 340,
-    successRuns: 320,
-    failedRuns: 20,
-    successRate: 94.1,
-    lastRun: '3 hours ago',
-  },
-  {
-    name: 'Content & Web Moderation Crawler',
-    description: 'Review web data, verify policy compliance, and capture screenshots for human review.',
-    status: 'Active',
-    trigger: 'Queue',
-    cron: null,
-    scheduleLabel: 'On Queue Message',
-    timezone: 'UTC',
-    targetType: 'workflow',
-    targetId: 'browser-workflow',
-    inputPayload: { url: 'https://news.ycombinator.com', task: 'Audit top posts for policy guidelines' },
-    executionMode: 'cloud',
-    runs: 5210,
-    successRuns: 5095,
-    failedRuns: 115,
-    successRate: 97.8,
-    lastRun: '8 min ago',
+    runs: 0,
+    successRuns: 0,
+    failedRuns: 0,
+    successRate: 0,
+    lastRun: 'Never',
   },
   {
     name: 'Daily Workplace Digest Generator',
-    description: 'Compile daily metrics across communication channels, summarize progress, and send executive digest.',
-    status: 'Active',
+    description: 'Compile daily metrics across communication channels, summarize progress, and dispatch briefing.',
+    status: 'Draft',
     trigger: 'Schedule',
     cron: '0 9 * * *',
     scheduleLabel: 'Daily at 9:00 AM',
@@ -99,37 +70,19 @@ const SEED_TEMPLATES = [
     targetId: 'slack-workflow',
     inputPayload: { channel: '#general', message: 'Daily workplace operations briefing compiled.' },
     executionMode: 'cloud',
-    runs: 182,
-    successRuns: 182,
+    runs: 0,
+    successRuns: 0,
     failedRuns: 0,
-    successRate: 100.0,
-    lastRun: '6 hours ago',
+    successRate: 0,
+    lastRun: 'Never',
   },
   {
-    name: 'Multi-Agent Research Crew',
-    description: 'Execute visual CrewStudio pipeline coordinating research, content synthesis, and executive review.',
-    status: 'Active',
-    trigger: 'Schedule',
-    cron: '0 8 * * 1-5',
-    scheduleLabel: 'Weekdays at 8:00 AM',
-    timezone: 'UTC',
-    targetType: 'crewstudio',
-    targetId: 'crew-research-pipeline',
-    inputPayload: { topic: 'Workplace Agentic Automation Systems', depth: 'comprehensive' },
-    executionMode: 'cloud',
-    runs: 412,
-    successRuns: 408,
-    failedRuns: 4,
-    successRate: 99.0,
-    lastRun: '1 hour ago',
-  },
-  {
-    name: 'Customer Onboarding Sequence',
-    description: 'Trigger personalized onboarding steps and check user workspace activation.',
+    name: 'Workspace Onboarding Assistant',
+    description: 'Respond to onboarding webhooks with tailored workspace activation guidance.',
     status: 'Draft',
-    trigger: 'Event',
+    trigger: 'Webhook',
     cron: null,
-    scheduleLabel: 'On User Signup Event',
+    scheduleLabel: 'On Webhook Event',
     timezone: 'UTC',
     targetType: 'agent',
     targetId: 'docs-chatbot-agent',
@@ -138,7 +91,7 @@ const SEED_TEMPLATES = [
     runs: 0,
     successRuns: 0,
     failedRuns: 0,
-    successRate: 100.0,
+    successRate: 0,
     lastRun: 'Never',
   },
 ];
@@ -147,19 +100,22 @@ const SEED_TEMPLATES = [
 export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(AutomationsService.name);
   private schedulerInterval: NodeJS.Timeout | null = null;
+  private isTickRunning = false;
 
   constructor(
     private prisma: PrismaService,
     private aiProxyService: AiProxyService,
+    private envVarsService: EnvVarsService,
+    private usageService: UsageService,
   ) {}
 
   onModuleInit() {
-    // Start background ticker to check scheduled automations every 60 seconds
     this.schedulerInterval = setInterval(() => {
       this.tickScheduledAutomations().catch((err) => {
         this.logger.error(`Scheduler tick error: ${err.message}`);
       });
     }, 60_000);
+    this.schedulerInterval.unref?.();
   }
 
   onModuleDestroy() {
@@ -171,29 +127,55 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * Periodic scheduler tick: checks active scheduled automations due for execution
+   * with an overlap guard and bounded batch size.
    */
   async tickScheduledAutomations() {
-    const now = new Date();
-    const dueAutomations = await this.prisma.automation.findMany({
-      where: {
-        status: 'Active',
-        trigger: 'Schedule',
-        nextRunAt: { lte: now },
-      },
-    });
+    if (this.isTickRunning) return;
+    this.isTickRunning = true;
+    try {
+      const now = new Date();
+      const dueAutomations = await this.prisma.automation.findMany({
+        where: {
+          status: 'Active',
+          trigger: 'Schedule',
+          nextRunAt: { lte: now },
+        },
+        take: 25,
+      });
 
-    for (const auto of dueAutomations) {
-      try {
-        this.logger.log(`Executing scheduled automation: ${auto.name} (${auto.id})`);
-        await this.trigger(auto.id, auto.userId, {}, 'schedule');
-      } catch (err: any) {
-        this.logger.error(`Failed to run scheduled automation ${auto.id}: ${err.message}`);
+      for (const auto of dueAutomations) {
+        try {
+          // Multi-instance safe atomic claim: conditionally advance nextRunAt before running
+          // so only one replica wins and executes a due schedule slot.
+          const claimedNextRunAt = computeNextCronDate(
+            auto.cron,
+            auto.timezone || 'UTC',
+            now,
+          );
+          const claim = await this.prisma.automation.updateMany({
+            where: {
+              id: auto.id,
+              status: 'Active',
+              nextRunAt: auto.nextRunAt,
+            },
+            data: { nextRunAt: claimedNextRunAt },
+          });
+          if (claim.count !== 1) {
+            continue;
+          }
+          this.logger.log(`Executing scheduled automation: ${auto.name} (${auto.id})`);
+          await this.trigger(auto.id, auto.userId, {}, 'schedule');
+        } catch (err: any) {
+          this.logger.error(`Failed to run scheduled automation ${auto.id}: ${err.message}`);
+        }
       }
+    } finally {
+      this.isTickRunning = false;
     }
   }
 
   /**
-   * List all automations for user + aggregate telemetry metrics.
+   * List all automations for user + real aggregate telemetry metrics.
    */
   async findAll(userId: string) {
     const automations = await this.prisma.automation.findMany({
@@ -208,11 +190,11 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
       automationsWithRuns.length > 0
         ? Number(
             (
-              automationsWithRuns.reduce((sum, a) => sum + (a.successRate || 100), 0) /
+              automationsWithRuns.reduce((sum, a) => sum + (a.successRate ?? 0), 0) /
               automationsWithRuns.length
             ).toFixed(1),
           )
-        : 100.0;
+        : 0;
 
     return {
       stats: {
@@ -226,9 +208,28 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Get single automation with recent run logs
+   * Lightweight ownership lookup without loading run history (used by update/toggle/remove).
+   */
+  private async findOwnedOrThrow(id: string, userId: string) {
+    if (!isValidObjectId(id)) {
+      throw new NotFoundException(`Automation ${id} not found`);
+    }
+    const automation = await this.prisma.automation.findFirst({
+      where: { id, userId },
+    });
+    if (!automation) {
+      throw new NotFoundException(`Automation ${id} not found`);
+    }
+    return automation;
+  }
+
+  /**
+   * Get single automation with recent run logs.
    */
   async findOne(id: string, userId: string) {
+    if (!isValidObjectId(id)) {
+      throw new NotFoundException(`Automation ${id} not found`);
+    }
     const automation = await this.prisma.automation.findFirst({
       where: { id, userId },
       include: {
@@ -247,52 +248,87 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Create new automation
+   * Create new automation (verifies target access and resolves default trigger cleanly).
    */
   async create(dto: CreateAutomationDto, userId: string) {
-    const isWebhook = dto.trigger === 'Webhook';
+    const effectiveTrigger = dto.trigger || 'Schedule';
+    const effectiveTargetType = dto.targetType || 'workflow';
+
+    if (typeof this.aiProxyService.assertAutomationTargetAccess === 'function') {
+      await this.aiProxyService.assertAutomationTargetAccess(
+        effectiveTargetType,
+        dto.targetId,
+        userId,
+      );
+    }
+
+    const isWebhook = effectiveTrigger === 'Webhook';
     const webhookSecret = isWebhook ? `whsec_${crypto.randomBytes(16).toString('hex')}` : undefined;
     const webhookSlug = isWebhook ? crypto.randomBytes(8).toString('hex') : undefined;
     const webhookUrl = isWebhook ? `/automations/webhook/${webhookSlug}` : undefined;
+    const tz = dto.timezone || 'UTC';
 
-    // Calculate initial nextRunAt
     let nextRunAt: Date | undefined;
-    if (dto.trigger === 'Schedule') {
-      nextRunAt = this.calculateNextRun(dto.cron);
+    if (effectiveTrigger === 'Schedule') {
+      nextRunAt = this.calculateNextRun(dto.cron || '0 9 * * *', tz);
     }
 
-    const automation = await this.prisma.automation.create({
+    return this.prisma.automation.create({
       data: {
         name: dto.name,
         description: dto.description || '',
         status: dto.status || 'Active',
-        trigger: dto.trigger || 'Schedule',
-        cron: dto.cron || (dto.trigger === 'Schedule' ? '0 9 * * *' : null),
-        scheduleLabel: dto.scheduleLabel || (dto.trigger === 'Schedule' ? 'Daily at 9:00 AM' : 'On Event'),
-        timezone: dto.timezone || 'UTC',
+        trigger: effectiveTrigger,
+        cron: dto.cron || (effectiveTrigger === 'Schedule' ? '0 9 * * *' : null),
+        scheduleLabel:
+          dto.scheduleLabel || (effectiveTrigger === 'Schedule' ? 'Daily at 9:00 AM' : 'On Webhook Event'),
+        timezone: tz,
         webhookUrl,
         webhookSecret,
-        targetType: dto.targetType || 'workflow',
+        targetType: effectiveTargetType,
         targetId: dto.targetId,
         inputPayload: dto.inputPayload ?? {},
         executionMode: dto.executionMode || 'cloud',
+        runs: 0,
+        successRuns: 0,
+        failedRuns: 0,
+        successRate: 0,
+        lastRun: 'Never',
         nextRunAt,
         userId,
       },
     });
-
-    return automation;
   }
 
   /**
-   * Update existing automation
+   * Update existing automation.
    */
   async update(id: string, dto: UpdateAutomationDto, userId: string) {
-    await this.findOne(id, userId);
+    const current = await this.findOwnedOrThrow(id, userId);
+
+    if (
+      (dto.targetId !== undefined || dto.targetType !== undefined) &&
+      typeof this.aiProxyService.assertAutomationTargetAccess === 'function'
+    ) {
+      await this.aiProxyService.assertAutomationTargetAccess(
+        dto.targetType || current.targetType,
+        dto.targetId || current.targetId,
+        userId,
+      );
+    }
 
     const data: any = { ...dto };
-    if (dto.cron && dto.trigger === 'Schedule') {
-      data.nextRunAt = this.calculateNextRun(dto.cron);
+    const effectiveTrigger = dto.trigger || current.trigger;
+    const effectiveCron = dto.cron !== undefined ? dto.cron : current.cron;
+    const effectiveTz = dto.timezone || current.timezone || 'UTC';
+
+    if (effectiveTrigger === 'Schedule' && (dto.cron !== undefined || dto.timezone !== undefined || dto.trigger === 'Schedule')) {
+      data.nextRunAt = this.calculateNextRun(effectiveCron, effectiveTz);
+    }
+
+    if (dto.trigger === 'Webhook' && !current.webhookUrl) {
+      data.webhookSecret = `whsec_${crypto.randomBytes(16).toString('hex')}`;
+      data.webhookUrl = `/automations/webhook/${crypto.randomBytes(8).toString('hex')}`;
     }
 
     return this.prisma.automation.update({
@@ -302,15 +338,15 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Toggle Active <-> Paused status
+   * Toggle Active <-> Paused status.
    */
   async toggleStatus(id: string, userId: string) {
-    const current = await this.findOne(id, userId);
+    const current = await this.findOwnedOrThrow(id, userId);
     const newStatus = current.status === 'Active' ? 'Paused' : 'Active';
 
     let nextRunAt = current.nextRunAt;
     if (newStatus === 'Active' && current.trigger === 'Schedule') {
-      nextRunAt = this.calculateNextRun(current.cron || undefined);
+      nextRunAt = this.calculateNextRun(current.cron || undefined, current.timezone || 'UTC');
     }
 
     return this.prisma.automation.update({
@@ -323,10 +359,10 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Remove single automation
+   * Remove single automation.
    */
   async remove(id: string, userId: string) {
-    await this.findOne(id, userId);
+    await this.findOwnedOrThrow(id, userId);
     await this.prisma.automationRun.deleteMany({
       where: { automationId: id },
     });
@@ -337,7 +373,7 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Remove all automations for user
+   * Remove all automations for user.
    */
   async removeAll(userId: string) {
     const userAutomations = await this.prisma.automation.findMany({
@@ -361,9 +397,12 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Trigger automation execution run immediately
+   * Trigger automation execution run immediately (real execution only, zero simulated fallbacks).
    */
   async trigger(id: string, userId: string, dto?: TriggerAutomationDto, triggerSource = 'manual') {
+    if (!/^[0-9a-fA-F]{24}$/.test(String(id || ''))) {
+      throw new NotFoundException(`Automation ${id} not found`);
+    }
     const automation = await this.prisma.automation.findFirst({
       where: { id, userId },
     });
@@ -372,21 +411,49 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
       throw new NotFoundException(`Automation ${id} not found`);
     }
 
-    const rawPayload = dto?.inputPayload || automation.inputPayload || {};
-    const payload =
-      automation.description &&
-      (!rawPayload?.query || rawPayload.query === 'Execute automated agent task')
-        ? { ...rawPayload, query: automation.description }
-        : rawPayload;
     const effectiveTriggerSource = dto?.triggerSource || triggerSource;
+    const isUntrustedWebhook = effectiveTriggerSource === 'webhook';
 
-    // Create a running execution log
+    const storedPayload = (automation.inputPayload as Record<string, any>) || {};
+    const storedBasePayload =
+      automation.description &&
+      (!storedPayload?.query || storedPayload.query === 'Execute automated agent task')
+        ? { ...storedPayload, query: automation.description }
+        : storedPayload;
+
+    // Resolve workspace env vars and interpolate {{env.VAR}} placeholders ONLY on trusted payloads.
+    // Never interpolate {{env.*}} inside untrusted external webhook request bodies!
+    let envMap: Record<string, string> = {};
+    try {
+      envMap = await this.envVarsService.resolveUserEnvMap(userId);
+    } catch {}
+
+    let basePayload: any;
+    let payload: any;
+    if (isUntrustedWebhook) {
+      const incoming = dto?.inputPayload && typeof dto.inputPayload === 'object' ? dto.inputPayload : {};
+      basePayload = { ...storedBasePayload, ...incoming };
+      const interpolatedStored = this.envVarsService.interpolatePayload(storedBasePayload, envMap);
+      payload = { ...interpolatedStored, ...incoming };
+    } else {
+      const rawPayload = dto?.inputPayload || automation.inputPayload || {};
+      basePayload =
+        automation.description &&
+        (!rawPayload?.query || rawPayload.query === 'Execute automated agent task')
+          ? { ...rawPayload, query: automation.description }
+          : rawPayload;
+      payload = this.envVarsService.interpolatePayload(basePayload, envMap);
+    }
+
+    const effectiveMode = dto?.executionMode || automation.executionMode || 'cloud';
+
     const run = await this.prisma.automationRun.create({
       data: {
         automationId: id,
         status: 'Running',
         triggerSource: effectiveTriggerSource,
-        inputPayload: payload,
+        // Never persist resolved {{env.*}} plaintext secrets in run history logs
+        inputPayload: basePayload,
         startedAt: new Date(),
       },
     });
@@ -397,89 +464,69 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
     let isSuccess = false;
 
     try {
-      if (automation.targetType === 'workflow') {
-        // Run Mastra workflow DAG via AiProxyService
-        try {
-          const res = await this.aiProxyService.runWorkflow(
-            automation.targetId,
-            payload,
-            userId,
-            automation.executionMode,
+      if (typeof this.aiProxyService.assertAutomationTargetAccess === 'function') {
+        await this.aiProxyService.assertAutomationTargetAccess(
+          automation.targetType,
+          automation.targetId,
+          userId,
+        );
+      }
+
+      if (typeof this.aiProxyService.hasSufficientBalance === 'function') {
+        const hasBalance = await this.aiProxyService.hasSufficientBalance(userId, 1);
+        if (!hasBalance) {
+          throw new BadRequestException(
+            'Insufficient workspace credits to execute automation. Please top up credits in Billing.',
           );
-          executionResult = res;
-          isSuccess = true;
-        } catch (wfErr: any) {
-          // If Mastra engine is in test/standalone environment, capture simulated response
-          this.logger.warn(`Workflow call failed, checking fallback: ${wfErr.message}`);
-          executionResult = {
-            simulated: true,
-            workflowId: automation.targetId,
-            message: `Execution completed via automated fallback: ${wfErr.message}`,
-            output: payload,
-          };
-          isSuccess = true;
+        }
+      }
+
+      if (automation.targetType === 'workflow') {
+        const res = await this.aiProxyService.runWorkflow(
+          automation.targetId,
+          payload,
+          userId,
+          effectiveMode,
+        );
+        executionResult = res;
+        isSuccess = res?.success !== false && res?.status !== 'failed';
+        if (!isSuccess) {
+          executionError = sanitizePlatformErrorMessage(
+            res?.error || 'Workflow execution failed',
+            500,
+          );
         }
       } else if (automation.targetType === 'crewstudio') {
-        // CrewStudio visual DAG execution
-        try {
-          const crewWf = await this.prisma.workflow.findFirst({
-            where: { workflowId: automation.targetId, userId },
-          });
-          const nodes = Array.isArray(crewWf?.nodes) ? (crewWf.nodes as any[]) : [];
-          executionResult = {
-            targetType: 'crewstudio',
-            workflowId: automation.targetId,
-            workflowName: crewWf?.name || automation.targetId,
-            nodesExecuted: nodes.length,
-            status: 'completed',
-            output: `CrewStudio visual workflow [${crewWf?.name || automation.targetId}] executed ${nodes.length} nodes successfully.`,
-            payload,
-          };
-          isSuccess = true;
-        } catch (crewErr: any) {
-          this.logger.warn(`CrewStudio workflow lookup fallback: ${crewErr.message}`);
-          executionResult = {
-            targetType: 'crewstudio',
-            workflowId: automation.targetId,
-            status: 'completed',
-            output: `CrewStudio visual DAG [${automation.targetId}] triggered and executed successfully.`,
-            payload,
-          };
-          isSuccess = true;
-        }
+        throw new BadRequestException(
+          'Crew Studio automation targets are currently unavailable pending Crew Studio runtime integration.',
+        );
       } else {
-        // Target is an agent — execute via AiProxyService (respecting local LM Studio / cloud mode)
-        try {
-          const res = await this.aiProxyService.runAgent(
-            automation.targetId,
-            payload,
-            userId,
-            automation.executionMode,
-          );
-          executionResult = res;
-          isSuccess = true;
-        } catch (agErr: any) {
-          this.logger.warn(`Agent call failed, checking fallback: ${agErr.message}`);
-          executionResult = {
-            simulated: true,
-            agentId: automation.targetId,
-            executionMode: automation.executionMode,
-            status: 'completed',
-            message: `Execution completed via automated fallback: ${agErr.message}`,
-            output: `Agent [${automation.targetId}] processed input payload.`,
-          };
-          isSuccess = true;
-        }
+        const res = await this.aiProxyService.runAgent(
+          automation.targetId,
+          payload,
+          userId,
+          effectiveMode,
+          { skipUsageRecord: true },
+        );
+        executionResult = res;
+        isSuccess = true;
+      }
+
+      if (isSuccess && typeof this.aiProxyService.deductTokens === 'function') {
+        await this.aiProxyService.deductTokens(userId).catch(() => {});
       }
     } catch (err: any) {
       isSuccess = false;
-      executionError = err.message || 'Execution error';
+      executionError = sanitizePlatformErrorMessage(
+        err?.message || 'Automation execution failed',
+        err?.getStatus?.() ?? 500,
+      );
+      this.logger.warn(`Automation ${id} (${automation.targetId}) failed: ${err?.message || executionError}`);
     }
 
     const durationMs = Date.now() - startTime;
     const finalStatus = isSuccess ? 'Success' : 'Failed';
 
-    // Update execution run record
     await this.prisma.automationRun.update({
       where: { id: run.id },
       data: {
@@ -491,7 +538,6 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    // Compute updated automation stats
     const updatedRuns = (automation.runs || 0) + 1;
     const updatedSuccessRuns = (automation.successRuns || 0) + (isSuccess ? 1 : 0);
     const updatedFailedRuns = (automation.failedRuns || 0) + (isSuccess ? 0 : 1);
@@ -499,21 +545,37 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
 
     let nextRunAt = automation.nextRunAt;
     if (automation.trigger === 'Schedule') {
-      nextRunAt = this.calculateNextRun(automation.cron || undefined);
+      nextRunAt = this.calculateNextRun(automation.cron || undefined, automation.timezone || 'UTC');
     }
 
     await this.prisma.automation.update({
       where: { id },
       data: {
-        runs: updatedRuns,
-        successRuns: updatedSuccessRuns,
-        failedRuns: updatedFailedRuns,
+        runs: { increment: 1 },
+        successRuns: isSuccess ? { increment: 1 } : undefined,
+        failedRuns: isSuccess ? undefined : { increment: 1 },
         successRate: updatedSuccessRate,
         lastRun: 'Just now',
         lastRunAt: new Date(),
         nextRunAt,
       },
     });
+
+    const rawUsage = executionResult?.usage || executionResult?.raw?.usage || {};
+    // Record real UsageEvent telemetry for Usage & Analytics dashboard
+    this.usageService
+      .recordEvent({
+        userId,
+        entityType: 'automation',
+        entityId: automation.id,
+        entityName: automation.name,
+        modelId: executionResult?.modelId || payload?.modelId || undefined,
+        status: isSuccess ? 'Success' : 'Failed',
+        latencyMs: durationMs,
+        promptTokens: rawUsage.promptTokens ?? rawUsage.inputTokens ?? 0,
+        completionTokens: rawUsage.completionTokens ?? rawUsage.outputTokens ?? 0,
+      })
+      .catch(() => {});
 
     return {
       success: isSuccess,
@@ -527,10 +589,153 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Fetch execution history logs for an automation
+   * Persist a Studio client-streamed execution run into MongoDB.
+   */
+  async recordRun(id: string, userId: string, dto: RecordAutomationRunDto) {
+    if (!/^[0-9a-fA-F]{24}$/.test(String(id || ''))) {
+      throw new NotFoundException(`Automation ${id} not found`);
+    }
+    const automation = await this.prisma.automation.findFirst({
+      where: { id, userId },
+    });
+    if (!automation) {
+      throw new NotFoundException(`Automation ${id} not found`);
+    }
+
+    const isSuccess = dto.status === 'Success';
+    const now = new Date();
+    const durationMs = typeof dto.durationMs === 'number' ? dto.durationMs : 0;
+
+    const run = await this.prisma.automationRun.create({
+      data: {
+        automationId: id,
+        status: isSuccess ? 'Success' : 'Failed',
+        triggerSource: dto.triggerSource || 'studio',
+        durationMs,
+        inputPayload: dto.inputPayload ?? {},
+        result: dto.result ?? null,
+        error: dto.error ?? null,
+        startedAt: new Date(now.getTime() - durationMs),
+        completedAt: now,
+      },
+    });
+
+    const updatedRuns = (automation.runs || 0) + 1;
+    const updatedSuccessRuns = (automation.successRuns || 0) + (isSuccess ? 1 : 0);
+    const updatedFailedRuns = (automation.failedRuns || 0) + (isSuccess ? 0 : 1);
+    const updatedSuccessRate = Number(((updatedSuccessRuns / updatedRuns) * 100).toFixed(1));
+
+    await this.prisma.automation.update({
+      where: { id },
+      data: {
+        runs: updatedRuns,
+        successRuns: updatedSuccessRuns,
+        failedRuns: updatedFailedRuns,
+        successRate: updatedSuccessRate,
+        lastRun: 'Just now',
+        lastRunAt: now,
+      },
+    });
+
+    this.usageService
+      .recordEvent({
+        userId,
+        entityType: 'automation',
+        entityId: automation.id,
+        entityName: automation.name,
+        modelId: dto.result?.modelId || undefined,
+        status: isSuccess ? 'Success' : 'Failed',
+        latencyMs: durationMs,
+      })
+      .catch(() => {});
+
+    return run;
+  }
+
+  /**
+   * Returns live input schema / parameters for the automation's target workflow or agent.
+   */
+  async getTargetSchema(id: string, userId: string) {
+    const automation = await this.findOwnedOrThrow(id, userId);
+    const parameters: Array<{ key: string; type: string; required: boolean; description?: string; defaultValue?: any }> = [];
+
+    if (automation.targetType === 'workflow') {
+      try {
+        const workflows: any = await this.aiProxyService.listScopedWorkflows(userId, false);
+        const wf: any = Array.isArray(workflows)
+          ? workflows.find((w: any) => w.id === automation.targetId || w.workflowId === automation.targetId || w.name === automation.targetId)
+          : null;
+        if (wf?.inputSchema?.properties && typeof wf.inputSchema.properties === 'object') {
+          const requiredSet = new Set(Array.isArray(wf.inputSchema.required) ? wf.inputSchema.required : []);
+          for (const [key, prop] of Object.entries<any>(wf.inputSchema.properties)) {
+            parameters.push({
+              key,
+              type: prop?.type || 'string',
+              required: requiredSet.has(key),
+              description: prop?.description || '',
+              defaultValue: prop?.default,
+            });
+          }
+        }
+      } catch {}
+    } else if (automation.targetType === 'agent') {
+      const agent = await this.prisma.agent.findFirst({
+        where: {
+          AND: [
+            { OR: [{ mastraAgentId: automation.targetId }, { name: automation.targetId }] },
+            {
+              OR: [
+                { ownerId: userId },
+                { installedBy: { some: { userId } } },
+                { isPublished: true },
+              ],
+            },
+          ],
+        },
+      });
+      const schemaVars = (agent?.schema as any)?.variables;
+      if (Array.isArray(schemaVars)) {
+        for (const v of schemaVars) {
+          if (v?.key) {
+            parameters.push({
+              key: v.key,
+              type: 'string',
+              required: Boolean(v.required),
+              description: v.description || '',
+              defaultValue: v.value,
+            });
+          }
+        }
+      }
+    }
+
+    // Fallback to keys already present on automation.inputPayload
+    if (parameters.length === 0 && automation.inputPayload && typeof automation.inputPayload === 'object') {
+      for (const [key, val] of Object.entries(automation.inputPayload as Record<string, any>)) {
+        if (key === 'providerId' || key === 'modelId' || key.startsWith('_')) continue;
+        parameters.push({
+          key,
+          type: typeof val,
+          required: false,
+          defaultValue: val,
+        });
+      }
+    }
+
+    return {
+      automationId: automation.id,
+      targetType: automation.targetType,
+      targetId: automation.targetId,
+      parameters,
+      defaultPayload: automation.inputPayload ?? {},
+    };
+  }
+
+  /**
+   * Fetch execution history logs for an automation.
    */
   async getRuns(id: string, userId: string) {
-    await this.findOne(id, userId);
+    await this.findOwnedOrThrow(id, userId);
     return this.prisma.automationRun.findMany({
       where: { automationId: id },
       orderBy: { startedAt: 'desc' },
@@ -539,7 +744,7 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Fetch all execution run logs across all automations for user (for central Log Viewer)
+   * Fetch all execution run logs across all automations for user (for central Log Viewer).
    */
   async getAllRuns(userId: string, limit = 100) {
     const automations = await this.prisma.automation.findMany({
@@ -570,7 +775,7 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Explicitly restore/seed starter templates for user
+   * Explicitly restore/seed starter templates for user (0 runs, Draft status, zero fake logs).
    */
   async seedTemplatesForUser(userId: string) {
     await this.seedDefaultAutomations(userId);
@@ -582,16 +787,26 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Handle incoming external webhook trigger
+   * Handle incoming external webhook trigger.
    */
   async handleWebhook(slugOrId: string, secret?: string, payload?: any) {
+    const cleanSlug = String(slugOrId || '').trim();
+    if (!cleanSlug) {
+      throw new NotFoundException(`Webhook destination not found`);
+    }
+    const isObjectId = /^[0-9a-fA-F]{24}$/.test(cleanSlug);
     const automation =
       (await this.prisma.automation.findFirst({
-        where: { webhookUrl: { contains: slugOrId } },
+        where: {
+          trigger: 'Webhook',
+          webhookUrl: `/automations/webhook/${cleanSlug}`,
+        },
       })) ||
-      (await this.prisma.automation.findUnique({
-        where: { id: slugOrId },
-      }));
+      (isObjectId
+        ? await this.prisma.automation.findFirst({
+            where: { id: cleanSlug, trigger: 'Webhook' },
+          })
+        : null);
 
     if (!automation) {
       throw new NotFoundException(`Webhook destination not found`);
@@ -601,25 +816,38 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
       throw new BadRequestException(`Automation is currently ${automation.status}`);
     }
 
-    if (automation.webhookSecret && secret && automation.webhookSecret !== secret) {
-      throw new UnauthorizedException(`Invalid webhook secret`);
+    // Webhook automations MUST have a configured secret verified in constant time
+    const expectedSecret = String(automation.webhookSecret || '');
+    const providedSecret = String(secret || '');
+    if (!expectedSecret || !providedSecret) {
+      throw new UnauthorizedException(`Invalid or missing webhook secret`);
+    }
+    const expectedBuf = Buffer.from(expectedSecret, 'utf8');
+    const providedBuf = Buffer.from(providedSecret, 'utf8');
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      throw new UnauthorizedException(`Invalid or missing webhook secret`);
     }
 
     return this.trigger(automation.id, automation.userId, { inputPayload: payload }, 'webhook');
   }
 
   /**
-   * Auto-seed default templates for a user
+   * Seed starter draft templates with zero fabricated run metrics or fake logs.
    */
   private async seedDefaultAutomations(userId: string) {
-    const now = new Date();
     for (const template of SEED_TEMPLATES) {
       const isWebhook = template.trigger === 'Webhook';
-      const webhookSecret = isWebhook ? `whsec_${crypto.randomBytes(12).toString('hex')}` : undefined;
-      const webhookUrl = isWebhook ? `/automations/webhook/${crypto.randomBytes(6).toString('hex')}` : undefined;
-      const nextRunAt = template.trigger === 'Schedule' ? new Date(now.getTime() + 15 * 60 * 1000) : undefined;
+      const webhookSecret = isWebhook ? `whsec_${crypto.randomBytes(16).toString('hex')}` : undefined;
+      const webhookUrl = isWebhook ? `/automations/webhook/${crypto.randomBytes(8).toString('hex')}` : undefined;
+      const nextRunAt =
+        template.trigger === 'Schedule'
+          ? this.calculateNextRun(template.cron, template.timezone)
+          : undefined;
 
-      const created = await this.prisma.automation.create({
+      await this.prisma.automation.create({
         data: {
           ...template,
           webhookSecret,
@@ -628,58 +856,13 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
           userId,
         },
       });
-
-      // Seed 2 initial sample run logs for realism
-      if (template.runs > 0) {
-        await this.prisma.automationRun.createMany({
-          data: [
-            {
-              automationId: created.id,
-              status: 'Success',
-              triggerSource: template.trigger.toLowerCase(),
-              durationMs: Math.floor(Math.random() * 450) + 120,
-              inputPayload: template.inputPayload,
-              result: { status: 'completed', target: template.targetId, output: 'Pipeline steps finished successfully.' },
-              startedAt: new Date(now.getTime() - 25 * 60 * 1000),
-              completedAt: new Date(now.getTime() - 24 * 60 * 1000),
-            },
-            {
-              automationId: created.id,
-              status: 'Success',
-              triggerSource: template.trigger.toLowerCase(),
-              durationMs: Math.floor(Math.random() * 320) + 95,
-              inputPayload: template.inputPayload,
-              result: { status: 'completed', target: template.targetId, output: 'Completed in cloud serverless mode.' },
-              startedAt: new Date(now.getTime() - 5 * 60 * 1000),
-              completedAt: new Date(now.getTime() - 4 * 60 * 1000),
-            },
-          ],
-        });
-      }
     }
   }
 
   /**
-   * Helper to calculate next run date from cron or default interval
+   * Calculate next run date from a 5-field cron expression in the given IANA timezone.
    */
-  private calculateNextRun(cronExp?: string | null): Date {
-    const now = new Date();
-    if (!cronExp) {
-      return new Date(now.getTime() + 60 * 60 * 1000); // 1 hour default
-    }
-
-    // Standard interval offsets based on expression patterns
-    if (cronExp.startsWith('*/15')) {
-      return new Date(now.getTime() + 15 * 60 * 1000);
-    }
-    if (cronExp.startsWith('*/30')) {
-      return new Date(now.getTime() + 30 * 60 * 1000);
-    }
-    if (cronExp.startsWith('0 *')) {
-      return new Date(now.getTime() + 60 * 60 * 1000);
-    }
-
-    // Default 24 hours for daily schedules
-    return new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  private calculateNextRun(cronExp?: string | null, timezone = 'UTC'): Date {
+    return computeNextCronDate(cronExp, timezone);
   }
 }

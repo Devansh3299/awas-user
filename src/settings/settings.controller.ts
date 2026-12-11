@@ -10,6 +10,7 @@ import {
   Request,
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { RateLimit, RateLimitGuard } from '../common/rate-limit.guard';
 import { SettingsService } from './settings.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
@@ -96,6 +97,8 @@ export class SettingsController {
    * POST /settings/security/password
    * Change user password after verifying current password
    */
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ windowMs: 60_000, max: 5, keyPrefix: 'settings:password' })
   @Post('security/password')
   changePassword(@Body() dto: ChangePasswordDto, @Request() req: any) {
     return this.settingsService.changePassword(req.user.id, dto);

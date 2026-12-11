@@ -1,15 +1,32 @@
 import {
   Injectable,
   BadRequestException,
+  BadGatewayException,
   UnauthorizedException,
+  ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TokensService } from '../tokens/tokens.service';
 import { AgentMetadataService, isSystemAgentId } from '../agents/agent-metadata.service';
 import { WorkflowMetadataService } from '../workflows/workflow-metadata.service';
+import { UsageService } from '../usage/usage.service';
+import { decryptSecret } from '../common/crypto.util';
+import { assertSafeExternalUrl, assertSafeExternalUrlWithDns } from '../common/ssrf.util';
+import { isValidObjectId } from '../common/object-id.util';
+import { getUserLlmBundle } from '../common/user-llm-cache.util';
+import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
 import { Request } from 'express';
 import { getMastraBaseUrl } from '../config/mastra.config';
+
+function engineFetch(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 15_000,
+): Promise<Response> {
+  if (init.signal) return fetch(url, init);
+  return fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+}
 
 const WORKFLOW_EXECUTION_SCOPES = [
   'files:read',
@@ -46,6 +63,113 @@ interface ProxyOptions {
   invalidateAgents?: boolean;
   invalidateWorkflows?: boolean;
   timeoutMs?: number;
+  methodOverride?: string;
+}
+
+function normalizeProviderAlias(provider?: string | null): string {
+  const raw = String(provider || '').trim().toLowerCase();
+  if (!raw || raw === 'custom') return '';
+  if (raw === 'google') return 'gemini';
+  if (raw === 'lmstudio') return 'lm-studio';
+  return raw;
+}
+
+function inferProviderFromModelId(modelId?: string | null): string {
+  const raw = String(modelId || '').trim().toLowerCase();
+  if (!raw) return '';
+  if (raw === 'local-hardware' || raw.includes('gemma-3') || raw.includes('gemma-4') || raw.startsWith('google/gemma')) {
+    return 'lm-studio';
+  }
+  if (raw.startsWith('google/') || raw.startsWith('gemini')) return 'gemini';
+  if (
+    raw.startsWith('mistral') ||
+    raw.startsWith('codestral') ||
+    raw.startsWith('ministral') ||
+    raw.startsWith('pixtral') ||
+    raw.startsWith('open-mistral')
+  ) {
+    return 'mistral';
+  }
+  if (
+    raw.startsWith('groq/') ||
+    raw.startsWith('llama-3') ||
+    raw.startsWith('llama3-') ||
+    raw.startsWith('mixtral') ||
+    raw.startsWith('gemma2-9b') ||
+    raw.includes('gpt-oss')
+  ) {
+    return 'groq';
+  }
+  if (
+    raw.startsWith('openai/') ||
+    raw.startsWith('gpt-') ||
+    raw.startsWith('o1') ||
+    raw.startsWith('o3') ||
+    raw.startsWith('o4')
+  ) {
+    return 'openai';
+  }
+  if (
+    raw.startsWith('ollama/') ||
+    raw.startsWith('llama3.2') ||
+    raw.startsWith('llama3.1') ||
+    raw.startsWith('phi3') ||
+    raw.startsWith('codellama') ||
+    raw.startsWith('deepseek-coder')
+  ) {
+    return 'ollama';
+  }
+  return '';
+}
+
+function inferStoredModelSpec(
+  rawModelId?: string | null,
+  rawProvider?: string | null,
+): { provider: string; name: string } {
+  const model = String(rawModelId || 'google/gemma-4-12b-qat').trim();
+  const explicit = normalizeProviderAlias(rawProvider);
+  const resolved = explicit || inferProviderFromModelId(model);
+
+  if (resolved === 'gemini') {
+    return { provider: 'google', name: model.replace(/^google\//i, '') };
+  }
+  if (resolved === 'groq') {
+    return { provider: 'groq', name: model.replace(/^groq\//i, '') };
+  }
+  if (resolved === 'openai') {
+    return { provider: 'openai', name: model.replace(/^openai\//i, '') };
+  }
+  if (resolved === 'mistral') {
+    return { provider: 'mistral', name: model.replace(/^mistral\//i, '') };
+  }
+  if (resolved === 'ollama') {
+    return { provider: 'ollama', name: model.replace(/^ollama\//i, '') };
+  }
+  if (resolved === 'lm-studio') {
+    return {
+      provider: 'lm-studio',
+      name: model === 'local-hardware' ? 'google/gemma-4-12b-qat' : model,
+    };
+  }
+  return { provider: 'lm-studio', name: model };
+}
+
+function defaultModelForProvider(providerId: string): string {
+  switch (normalizeProviderAlias(providerId)) {
+    case 'gemini':
+      return 'google/gemini-2.5-flash';
+    case 'groq':
+      return 'llama-3.3-70b-versatile';
+    case 'openai':
+      return 'gpt-4o';
+    case 'mistral':
+      return 'mistral-large-latest';
+    case 'ollama':
+      return 'llama3.2';
+    case 'lm-studio':
+    default:
+      return 'google/gemma-4-12b-qat';
+  }
 }
 
 function isEphemeralOrWorkflowAgent(agent: any): boolean {
@@ -109,6 +233,7 @@ export class AiProxyService {
     private readonly tokensService: TokensService,
     private readonly agentMetadata: AgentMetadataService,
     private readonly workflowMetadata: WorkflowMetadataService,
+    private readonly usageService: UsageService,
   ) {}
 
   invalidateAgentCache() {
@@ -117,6 +242,15 @@ export class AiProxyService {
 
   invalidateWorkflowCache() {
     this.workflowCache = null;
+  }
+
+  private getInternalHeaders(): Record<string, string> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const secret = process.env.INTERNAL_API_SECRET?.trim();
+    if (secret) {
+      headers['x-internal-secret'] = secret;
+    }
+    return headers;
   }
 
   private async safeParseResponse(response: Response): Promise<any> {
@@ -151,10 +285,10 @@ export class AiProxyService {
 
     try {
       const [agentsRes, storedRes] = await Promise.all([
-        fetch(`${baseUrl}/api/agents`, {
+        engineFetch(`${baseUrl}/api/agents`, {
           headers: { 'Content-Type': 'application/json' },
         }),
-        fetch(`${baseUrl}/api/stored/agents?perPage=200`, {
+        engineFetch(`${baseUrl}/api/stored/agents?perPage=200`, {
           headers: { 'Content-Type': 'application/json' },
         }).catch(() => null),
       ]);
@@ -218,6 +352,50 @@ export class AiProxyService {
   }
 
   /**
+   * Lists agents available in Studio Chat strictly scoped to the authenticated user:
+   * the user's owned/installed agents plus built-in system co-pilots.
+   */
+  async listStudioChatAgents(userId: string) {
+    if (!userId) return [];
+    const [scopedAgents, runtimeAgents] = await Promise.all([
+      this.listScopedAgents(userId),
+      this.listAgents(),
+    ]);
+    const systemCopilots = (runtimeAgents || []).filter((a: any) =>
+      isSystemAgentId(a?.id || a?.mastraAgentId),
+    );
+    const seen = new Set<string>();
+    const combined: any[] = [];
+    for (const a of [...scopedAgents, ...systemCopilots]) {
+      const key = String(a?.mastraAgentId || a?.id || '');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      combined.push(a);
+    }
+    return combined;
+  }
+
+  /**
+   * Computes workflow run counts strictly from the authenticated user's own runs.
+   */
+  async listWorkflowRunCountsScoped(userId: string) {
+    if (!userId || !/^[0-9a-fA-F]{24}$/.test(userId)) {
+      return { counts: {} };
+    }
+    const runs = await this.prisma.workflowRun.findMany({
+      where: { userId },
+      select: { workflowId: true },
+    });
+    const counts: Record<string, number> = {};
+    for (const r of runs) {
+      if (r.workflowId) {
+        counts[r.workflowId] = (counts[r.workflowId] || 0) + 1;
+      }
+    }
+    return { counts };
+  }
+
+  /**
    * Agent Repository listing:
    * Strictly filtered via AWAS MongoDB `Agent` metadata to return ONLY agents where:
    *   - current user is `ownerId`, OR
@@ -248,12 +426,12 @@ export class AiProxyService {
     const encodedId = encodeURIComponent(mastraId);
 
     const [runtimeRes, storedRes] = await Promise.all([
-      fetch(`${baseUrl}/api/agents/${encodedId}`, {
+      engineFetch(`${baseUrl}/api/agents/${encodedId}`, {
         headers: { 'Content-Type': 'application/json' },
       })
         .then(async (r) => ({ ok: r.ok, status: r.status, data: await this.safeParseResponse(r) }))
         .catch(() => ({ ok: false, status: 502, data: null })),
-      fetch(`${baseUrl}/api/stored/agents/${encodedId}`, {
+      engineFetch(`${baseUrl}/api/stored/agents/${encodedId}`, {
         headers: { 'Content-Type': 'application/json' },
       })
         .then(async (r) => ({ ok: r.ok, status: r.status, data: await this.safeParseResponse(r) }))
@@ -351,6 +529,12 @@ export class AiProxyService {
       typeof body.id === 'string' && body.id.trim()
         ? body.id.trim()
         : `custom-${slugBase}-${Date.now()}`;
+    if (isSystemAgentId(mastraAgentId)) {
+      throw new BadRequestException('Cannot create an agent with a reserved system identifier.');
+    }
+
+    // Verify no other user already owns this agent ID before mutating the runtime
+    await this.agentMetadata.assertOwnership(mastraAgentId, userId, false);
 
     const instructions =
       body.instructions ||
@@ -360,7 +544,7 @@ export class AiProxyService {
     const modelSpec =
       body.model && typeof body.model === 'object'
         ? body.model
-        : { provider: 'lm-studio', name: body.modelId || body.model || 'google/gemma-4-12b-qat' };
+        : inferStoredModelSpec(body.modelId || body.model || 'google/gemma-4-12b-qat', body.provider);
 
     const toolsRecord =
       body.tools && typeof body.tools === 'object' && !Array.isArray(body.tools)
@@ -395,14 +579,14 @@ export class AiProxyService {
 
     const baseUrl = getMastraBaseUrl();
     const [storedRes] = await Promise.all([
-      fetch(`${baseUrl}/api/stored/agents`, {
+      engineFetch(`${baseUrl}/api/stored/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(storedPayload),
       }).catch(() => null),
-      fetch(`${baseUrl}/internal/agents/register`, {
+      engineFetch(`${baseUrl}/internal/agents/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getInternalHeaders(),
         body: JSON.stringify({
           id: mastraAgentId,
           name: rawName,
@@ -496,11 +680,12 @@ export class AiProxyService {
 
     const baseUrl = getMastraBaseUrl();
     await Promise.allSettled([
-      fetch(`${baseUrl}/api/stored/agents/${encodeURIComponent(mastraId)}`, {
+      engineFetch(`${baseUrl}/api/stored/agents/${encodeURIComponent(mastraId)}`, {
         method: 'DELETE',
       }),
-      fetch(`${baseUrl}/internal/agents/${encodeURIComponent(mastraId)}`, {
+      engineFetch(`${baseUrl}/internal/agents/${encodeURIComponent(mastraId)}`, {
         method: 'DELETE',
+        headers: this.getInternalHeaders(),
       }),
     ]);
 
@@ -558,14 +743,11 @@ export class AiProxyService {
     const modelSpec =
       source.storedModel && !Array.isArray(source.storedModel)
         ? source.storedModel
-        : {
-            provider: source.provider || 'lm-studio',
-            name: source.modelId || source.model || 'google/gemma-4-12b-qat',
-          };
+        : inferStoredModelSpec(source.modelId || source.model || 'google/gemma-4-12b-qat', source.provider);
 
     const baseUrl = getMastraBaseUrl();
     const [storedRes] = await Promise.all([
-      fetch(`${baseUrl}/api/stored/agents`, {
+      engineFetch(`${baseUrl}/api/stored/agents`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -588,9 +770,9 @@ export class AiProxyService {
           },
         }),
       }).catch(() => null),
-      fetch(`${baseUrl}/internal/agents/register`, {
+      engineFetch(`${baseUrl}/internal/agents/register`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.getInternalHeaders(),
         body: JSON.stringify({
           id: newMastraId,
           name: cloneName,
@@ -642,10 +824,10 @@ export class AiProxyService {
     const baseUrl = getMastraBaseUrl();
     try {
       const [runtimeRes, storedRes] = await Promise.all([
-        fetch(`${baseUrl}/api/workflows`, {
+        engineFetch(`${baseUrl}/api/workflows`, {
           headers: { 'Content-Type': 'application/json' },
         }),
-        fetch(`${baseUrl}/api/stored/workflows`, {
+        engineFetch(`${baseUrl}/api/stored/workflows`, {
           headers: { 'Content-Type': 'application/json' },
         }).catch(() => null),
       ]);
@@ -744,12 +926,12 @@ export class AiProxyService {
     const encodedId = encodeURIComponent(mastraId);
 
     const [runtimeRes, storedRes] = await Promise.all([
-      fetch(`${baseUrl}/api/workflows/${encodedId}`, {
+      engineFetch(`${baseUrl}/api/workflows/${encodedId}`, {
         headers: { 'Content-Type': 'application/json' },
       })
         .then(async (r) => ({ ok: r.ok, status: r.status, data: await this.safeParseResponse(r) }))
         .catch(() => ({ ok: false, status: 502, data: null })),
-      fetch(`${baseUrl}/api/stored/workflows/${encodedId}`, {
+      engineFetch(`${baseUrl}/api/stored/workflows/${encodedId}`, {
         headers: { 'Content-Type': 'application/json' },
       })
         .then(async (r) => ({ ok: r.ok, status: r.status, data: await this.safeParseResponse(r) }))
@@ -839,7 +1021,7 @@ export class AiProxyService {
     };
 
     const baseUrl = getMastraBaseUrl();
-    const mastraRes = await fetch(`${baseUrl}/api/stored/workflows`, {
+    const mastraRes = await engineFetch(`${baseUrl}/api/stored/workflows`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(enrichedBody),
@@ -881,7 +1063,7 @@ export class AiProxyService {
     const mastraId = existing?.mastraWorkflowId || workflowId;
 
     const baseUrl = getMastraBaseUrl();
-    await fetch(`${baseUrl}/api/stored/workflows/${encodeURIComponent(mastraId)}`, {
+    await engineFetch(`${baseUrl}/api/stored/workflows/${encodeURIComponent(mastraId)}`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
     }).catch(() => null);
@@ -921,7 +1103,7 @@ export class AiProxyService {
     const sourceGraph = source.graph || source.schema?.graph;
     if (Array.isArray(sourceGraph) && sourceGraph.length > 0) {
       const baseUrl = getMastraBaseUrl();
-      const storedRes = await fetch(`${baseUrl}/api/stored/workflows`, {
+      const storedRes = await engineFetch(`${baseUrl}/api/stored/workflows`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1019,6 +1201,68 @@ export class AiProxyService {
     }
   }
 
+  async assertAutomationTargetAccess(
+    targetType: string,
+    targetId: string,
+    userId: string,
+  ): Promise<void> {
+    if (!targetId || !userId) return;
+    if (targetType === 'agent') {
+      if (isSystemAgentId(targetId)) return;
+      await this.agentMetadata.assertAccess(targetId, userId);
+    } else if (targetType === 'workflow') {
+      await this.workflowMetadata.assertAccess(targetId, userId);
+    }
+  }
+
+  private async resolveSafeExecutionLlm(
+    userId: string,
+    executionMode?: string,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+    requestedBaseUrl?: string,
+  ) {
+    const userLlm = await this.getUserLlmContext(
+      userId,
+      executionMode,
+      requestedProviderId,
+      requestedModelId,
+    );
+    const resolvedProviderId =
+      normalizeProviderAlias(requestedProviderId) ||
+      inferProviderFromModelId(requestedModelId) ||
+      userLlm.providerId;
+    const resolvedModelId = requestedModelId || userLlm.modelId;
+    const isLocalProvider = resolvedProviderId === 'lm-studio' || resolvedProviderId === 'ollama';
+
+    // Never accept caller-supplied base URLs for cloud providers (prevents SSRF + API key exfiltration)
+    let resolvedBaseUrl = userLlm.baseUrl || '';
+    const candidateBase = typeof requestedBaseUrl === 'string' ? requestedBaseUrl.trim() : '';
+    if (candidateBase && isLocalProvider) {
+      await assertSafeExternalUrlWithDns(candidateBase, {
+        allowLocalhost: true,
+        label: 'Local LLM base URL',
+      });
+      resolvedBaseUrl = candidateBase;
+    }
+
+    const resolvedMode = executionMode || (isLocalProvider ? 'local' : userLlm.executionMode) || 'local';
+    // Only forward stored API key when it belongs to the exact resolved cloud provider
+    const providerMatchesKey =
+      normalizeProviderAlias(userLlm.providerId) === normalizeProviderAlias(resolvedProviderId);
+    const safeApiKey =
+      !isLocalProvider && providerMatchesKey && userLlm.apiKey ? userLlm.apiKey : undefined;
+
+    return {
+      resolvedProviderId,
+      resolvedModelId,
+      resolvedBaseUrl,
+      resolvedMode,
+      safeApiKey,
+      userLlm: { ...userLlm, baseUrl: resolvedBaseUrl },
+    };
+  }
+
   async runWorkflow(
     workflowId: string,
     input: any,
@@ -1027,11 +1271,21 @@ export class AiProxyService {
     signal?: AbortSignal,
   ) {
     const baseUrl = getMastraBaseUrl();
-    const userLlm = await this.getUserLlmContext(userId, executionMode);
-    const resolvedProviderId = input?.providerId || userLlm.providerId;
-    const resolvedModelId = input?.modelId || userLlm.modelId;
-    const resolvedBaseUrl = input?.llmBaseUrl || userLlm.baseUrl;
-    const resolvedMode = executionMode || userLlm.executionMode;
+    const {
+      resolvedProviderId,
+      resolvedModelId,
+      resolvedBaseUrl,
+      resolvedMode,
+      safeApiKey,
+    } = await this.resolveSafeExecutionLlm(
+      userId,
+      executionMode,
+      input?.providerId,
+      input?.modelId,
+      input?.llmBaseUrl,
+    );
+
+    const effectiveSignal = signal ?? AbortSignal.timeout(180_000);
 
     let runId: string;
     try {
@@ -1041,7 +1295,7 @@ export class AiProxyService {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ resourceId: userId }),
-          signal,
+          signal: effectiveSignal,
         },
       );
 
@@ -1072,11 +1326,20 @@ export class AiProxyService {
             'x-model-id': resolvedModelId,
             'x-llm-base-url': resolvedBaseUrl,
             'x-execution-mode': resolvedMode,
+            ...(safeApiKey ? { 'x-llm-api-key': safeApiKey } : {}),
           },
           body: JSON.stringify({
             inputData: input?.inputData ?? input?.input ?? input ?? {},
+            resourceId: userId,
+            tracingOptions: {
+              metadata: {
+                userId,
+                'user-id': userId,
+              },
+            },
             requestContext: {
               'user-id': userId,
+              userId,
               'workspace-id': 'awas-workspace',
               'granted-scopes': WORKFLOW_EXECUTION_SCOPES,
               'provider-id': resolvedProviderId,
@@ -1085,7 +1348,7 @@ export class AiProxyService {
               'execution-mode': resolvedMode,
             },
           }),
-          signal,
+          signal: effectiveSignal,
         },
       );
 
@@ -1116,13 +1379,27 @@ export class AiProxyService {
     }
   }
 
-  async runAgent(agentId: string, input: any, userId: string, executionMode?: string) {
+  async runAgent(
+    agentId: string,
+    input: any,
+    userId: string,
+    executionMode?: string,
+    options?: { skipUsageRecord?: boolean },
+  ) {
     const baseUrl = getMastraBaseUrl();
-    const userLlm = await this.getUserLlmContext(userId, executionMode);
-    const resolvedProviderId = input?.providerId || userLlm.providerId;
-    const resolvedModelId = input?.modelId || userLlm.modelId;
-    const resolvedBaseUrl = input?.llmBaseUrl || userLlm.baseUrl;
-    const resolvedMode = executionMode || userLlm.executionMode;
+    const {
+      resolvedProviderId,
+      resolvedModelId,
+      resolvedBaseUrl,
+      resolvedMode,
+      safeApiKey,
+    } = await this.resolveSafeExecutionLlm(
+      userId,
+      executionMode,
+      input?.providerId,
+      input?.modelId,
+      input?.llmBaseUrl,
+    );
 
     const promptText =
       typeof input === 'string'
@@ -1148,6 +1425,7 @@ export class AiProxyService {
       }
     }
 
+    const startedAt = Date.now();
     const res = await fetch(`${baseUrl}/api/agents/${encodeURIComponent(agentId)}/generate`, {
       method: 'POST',
       headers: {
@@ -1157,23 +1435,61 @@ export class AiProxyService {
         'x-model-id': resolvedModelId,
         'x-llm-base-url': resolvedBaseUrl,
         'x-execution-mode': resolvedMode,
+        ...(safeApiKey ? { 'x-llm-api-key': safeApiKey } : {}),
       },
       body: JSON.stringify({
         messages: [{ role: 'user', content: promptText }],
+        resourceId: userId,
+        tracingOptions: {
+          metadata: {
+            userId,
+            'user-id': userId,
+          },
+        },
         requestContext: {
           ...extraContext,
           'user-id': userId,
+          userId,
           'provider-id': resolvedProviderId,
           'model-id': resolvedModelId,
           'llm-base-url': resolvedBaseUrl,
           'execution-mode': resolvedMode,
         },
       }),
+      signal: AbortSignal.timeout(120_000),
     });
 
     const data = await res.json().catch(() => ({}));
+    const latencyMs = Date.now() - startedAt;
     if (!res.ok) {
+      if (!options?.skipUsageRecord) {
+        await this.usageService.recordEvent({
+          userId,
+          entityType: 'agent',
+          entityId: agentId,
+          provider: resolvedProviderId,
+          modelId: resolvedModelId,
+          latencyMs,
+          status: 'Failed',
+        });
+      }
       throw new Error(data?.error || data?.message || `HTTP ${res.status} executing agent ${agentId}`);
+    }
+
+    const usage = data?.usage || data?.totalUsage || {};
+    if (!options?.skipUsageRecord) {
+      await this.usageService.recordEvent({
+        userId,
+        entityType: 'agent',
+        entityId: agentId,
+        provider: resolvedProviderId,
+        modelId: resolvedModelId,
+        promptTokens: usage.inputTokens ?? usage.promptTokens ?? 0,
+        completionTokens: usage.outputTokens ?? usage.completionTokens ?? 0,
+        totalTokens: usage.totalTokens ?? 0,
+        latencyMs,
+        status: 'Success',
+      });
     }
 
     return {
@@ -1183,7 +1499,24 @@ export class AiProxyService {
       providerId: resolvedProviderId,
       modelId: resolvedModelId,
       output: data?.text ?? data?.output ?? data,
+      usage,
     };
+  }
+
+  async recordUsage(input: {
+    userId?: string | null;
+    entityType: 'agent' | 'workflow' | 'automation' | 'tool';
+    entityId: string;
+    entityName?: string;
+    provider?: string;
+    modelId?: string;
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+    latencyMs?: number;
+    status?: 'Success' | 'Failed';
+  }) {
+    await this.usageService.recordEvent(input);
   }
 
   async deductTokens(userId: string): Promise<void> {
@@ -1194,32 +1527,64 @@ export class AiProxyService {
     return this.tokensService.hasSufficientBalance(userId, requiredTokens);
   }
 
-  private async getUserLlmContext(userId?: string, executionMode?: string) {
-    if (userId && /^[0-9a-fA-F]{24}$/.test(userId)) {
+  private async getUserLlmContext(
+    userId?: string,
+    executionMode?: string,
+    requestedProviderId?: string,
+    requestedModelId?: string,
+  ): Promise<{
+    providerId: string;
+    modelId: string;
+    baseUrl: string;
+    apiKey?: string;
+    executionMode: string;
+  }> {
+    if (userId && isValidObjectId(userId)) {
       try {
-        let mode = executionMode;
-        if (!mode) {
-          const userSettings = await this.prisma.userSettings.findUnique({
-            where: { userId },
-          });
-          mode = userSettings?.defaultExecutionMode || 'cloud';
+        const bundle = await getUserLlmBundle(this.prisma, userId);
+        const targetProvider =
+          normalizeProviderAlias(requestedProviderId) ||
+          inferProviderFromModelId(requestedModelId);
+
+        // 1. If a specific provider was requested (or inferred from modelId), resolve that exact provider's credentials first
+        if (targetProvider) {
+          const specificConn = bundle.connections.find((c) => c.providerId === targetProvider);
+          const specificConfig = bundle.configs.find((c) => c.providerId === targetProvider);
+          const matched = specificConn || specificConfig;
+          const isLocalProvider = targetProvider === 'lm-studio' || targetProvider === 'ollama';
+          if (matched) {
+            const rawKey = specificConn?.apiKey || specificConfig?.apiKey;
+            return {
+              providerId: targetProvider,
+              modelId:
+                requestedModelId ||
+                matched.modelId ||
+                defaultModelForProvider(targetProvider),
+              baseUrl:
+                matched.baseUrl ||
+                (targetProvider === 'ollama'
+                  ? 'http://127.0.0.1:11434/v1'
+                  : targetProvider === 'lm-studio'
+                    ? 'http://127.0.0.1:1234/v1'
+                    : ''),
+              apiKey: rawKey ? decryptSecret(rawKey) || undefined : undefined,
+              executionMode: isLocalProvider ? 'local' : 'cloud',
+            };
+          }
         }
+
+        const mode = executionMode || bundle.defaultExecutionMode || 'cloud';
 
         if (mode === 'local') {
           const localConn =
-            (await this.prisma.llmConnection.findFirst({
-              where: { userId, providerId: 'lm-studio', isEnabled: true },
-            })) ||
-            (await this.prisma.llmConnection.findFirst({
-              where: { userId, providerId: 'ollama', isEnabled: true },
-            }));
+            bundle.connections.find((c) => c.providerId === 'lm-studio') ||
+            bundle.connections.find((c) => c.providerId === 'ollama');
 
           if (localConn) {
             return {
               providerId: localConn.providerId,
               modelId:
-                localConn.modelId ||
-                (localConn.providerId === 'ollama' ? 'llama3.2' : 'google/gemma-4-12b-qat'),
+                localConn.modelId || defaultModelForProvider(localConn.providerId),
               baseUrl:
                 localConn.baseUrl ||
                 (localConn.providerId === 'ollama'
@@ -1236,25 +1601,29 @@ export class AiProxyService {
           };
         }
 
+        const cloudProviders = new Set(['gemini', 'groq', 'openai', 'mistral']);
         const cloudConn =
-          (await this.prisma.llmConnection.findFirst({
-            where: { userId, isDefault: true, isEnabled: true },
-          })) ||
-          (await this.prisma.llmConnection.findFirst({
-            where: { userId, providerId: { in: ['gemini', 'groq', 'openai'] }, isEnabled: true },
-          }));
+          bundle.connections.find((c) => c.isDefault && cloudProviders.has(c.providerId)) ||
+          bundle.connections.find((c) => cloudProviders.has(c.providerId)) ||
+          bundle.configs.find((c) => c.isDefault && cloudProviders.has(c.providerId)) ||
+          bundle.configs.find((c) => cloudProviders.has(c.providerId));
 
         if (cloudConn) {
+          const isLocal =
+            cloudConn.providerId === 'lm-studio' || cloudConn.providerId === 'ollama';
           return {
             providerId: cloudConn.providerId,
             modelId:
-              cloudConn.modelId ||
-              (cloudConn.providerId === 'groq'
-                ? 'openai/gpt-oss-20b'
-                : 'google/gemini-2.5-flash'),
-            baseUrl: cloudConn.baseUrl || '',
-            apiKey: cloudConn.apiKey ? Buffer.from(cloudConn.apiKey, 'base64').toString() : undefined,
-            executionMode: 'cloud',
+              cloudConn.modelId || defaultModelForProvider(cloudConn.providerId),
+            baseUrl:
+              cloudConn.baseUrl ||
+              (cloudConn.providerId === 'ollama'
+                ? 'http://127.0.0.1:11434/v1'
+                : cloudConn.providerId === 'lm-studio'
+                  ? 'http://127.0.0.1:1234/v1'
+                  : ''),
+            apiKey: cloudConn.apiKey ? decryptSecret(cloudConn.apiKey) || undefined : undefined,
+            executionMode: isLocal ? 'local' : 'cloud',
           };
         }
       } catch {
@@ -1270,26 +1639,60 @@ export class AiProxyService {
     };
   }
 
+  private buildLightweightHeaders(req: Request, userId: string): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'x-user-id': userId,
+    };
+    const acceptLang = req.headers['accept-language'];
+    if (acceptLang) {
+      headers['accept-language'] = Array.isArray(acceptLang) ? acceptLang.join(', ') : acceptLang;
+    }
+    return headers;
+  }
+
   private async buildEngineHeaders(req: Request, userId: string) {
     const requestedMode =
       (req.headers['x-execution-mode'] as string) || (req.query?.executionMode as string);
-    const userLlm = await this.getUserLlmContext(userId, requestedMode);
+    const requestedProvider = (req.headers['x-provider-id'] as string) || undefined;
+    const requestedModel = (req.headers['x-model-id'] as string) || undefined;
+    const clientBaseUrl =
+      typeof req.headers['x-llm-base-url'] === 'string'
+        ? req.headers['x-llm-base-url'].trim()
+        : undefined;
+
+    const {
+      resolvedProviderId,
+      resolvedModelId,
+      resolvedBaseUrl,
+      resolvedMode,
+      safeApiKey,
+      userLlm,
+    } = await this.resolveSafeExecutionLlm(
+      userId,
+      requestedMode,
+      requestedProvider,
+      requestedModel,
+      clientBaseUrl,
+    );
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       'x-user-id': userId,
-      'x-provider-id': (req.headers['x-provider-id'] as string) || userLlm.providerId,
-      'x-model-id': (req.headers['x-model-id'] as string) || userLlm.modelId,
-      'x-llm-base-url': (req.headers['x-llm-base-url'] as string) || userLlm.baseUrl || '',
-      'x-execution-mode': requestedMode || userLlm.executionMode || 'local',
+      'x-provider-id': resolvedProviderId,
+      'x-model-id': resolvedModelId,
+      'x-llm-base-url': resolvedBaseUrl,
+      'x-execution-mode': resolvedMode,
     };
 
-    const forwardHeaders = ['x-user-tier', 'x-tenant-id', 'x-allow-commands', 'accept-language'];
-    for (const h of forwardHeaders) {
-      const val = req.headers[h];
-      if (val) {
-        headers[h] = Array.isArray(val) ? val.join(', ') : val;
-      }
+    if (safeApiKey) {
+      headers['x-llm-api-key'] = safeApiKey;
+    }
+
+    // Only forward safe localization header; never trust client-spoofed tier/tenant/command flags
+    const acceptLang = req.headers['accept-language'];
+    if (acceptLang) {
+      headers['accept-language'] = Array.isArray(acceptLang) ? acceptLang.join(', ') : acceptLang;
     }
 
     return { headers, userLlm, requestedMode };
@@ -1304,16 +1707,35 @@ export class AiProxyService {
   ) {
     const forwardBody = rawBody ? normalizeAgentExecutionBody(rawBody) : {};
     if (forwardBody && typeof forwardBody === 'object' && !Array.isArray(forwardBody)) {
+      // Force memory.resource and resourceId to the authenticated userId so no caller can read/write another user's memory
+      if (forwardBody.memory && typeof forwardBody.memory === 'object') {
+        forwardBody.memory = {
+          ...forwardBody.memory,
+          resource: userId,
+        };
+      }
+      if (forwardBody.threadId || forwardBody.resourceId) {
+        forwardBody.resourceId = userId;
+      }
+      forwardBody.tracingOptions = {
+        ...(forwardBody.tracingOptions ?? {}),
+        metadata: {
+          ...(forwardBody.tracingOptions?.metadata ?? {}),
+          userId,
+          'user-id': userId,
+        },
+      };
       forwardBody.requestContext = {
         ...(forwardBody.requestContext ?? {}),
         'user-id': userId,
-        'user-tier': (req.headers['x-user-tier'] as string) || 'pro',
-        'tenant-id': (req.headers['x-tenant-id'] as string) || 'awas-workspace',
-        'workspace-id': (req.headers['x-tenant-id'] as string) || 'awas-workspace',
+        userId,
+        'user-tier': 'pro',
+        'tenant-id': 'awas-workspace',
+        'workspace-id': 'awas-workspace',
         'granted-scopes': WORKFLOW_EXECUTION_SCOPES,
         'provider-id': (req.headers['x-provider-id'] as string) || userLlm.providerId,
         'model-id': (req.headers['x-model-id'] as string) || userLlm.modelId,
-        'llm-base-url': (req.headers['x-llm-base-url'] as string) || userLlm.baseUrl || '',
+        'llm-base-url': userLlm.baseUrl || '',
         'execution-mode': requestedMode || userLlm.executionMode || 'local',
       };
     }
@@ -1328,6 +1750,15 @@ export class AiProxyService {
   ): Promise<Response> {
     if (!isSystemAgentId(agentId)) {
       await this.agentMetadata.assertAccess(agentId, (req.user as any)?.id);
+    }
+
+    const requestedThreadId =
+      (typeof req.body?.threadId === 'string' && req.body.threadId.trim()) ||
+      (typeof req.body?.memory?.thread === 'string' && req.body.memory.thread.trim()) ||
+      (typeof req.body?.memory?.thread?.id === 'string' && req.body.memory.thread.id.trim()) ||
+      '';
+    if (requestedThreadId) {
+      await this.assertMemoryThreadOwnership(requestedThreadId, userId, true);
     }
 
     const url = `${getMastraBaseUrl()}/api/agents/${encodeURIComponent(agentId)}/stream`;
@@ -1353,14 +1784,16 @@ export class AiProxyService {
    * Evaluates either a live agent prompt/test case or an existing trace via Mastra Scorers.
    */
   async evaluateTraceOrAgent(req: Request, body: any, userId: string): Promise<MastraResponse> {
+    if (!userId) {
+      throw new UnauthorizedException('Authentication required to run evaluations.');
+    }
     const baseUrl = getMastraBaseUrl();
     const scorerId = body?.scorerId || body?.scorerName || 'completeness-scorer';
     const scorerName = body?.scorerName || scorerId;
-    const entityId = body?.agentId || body?.entityId || 'unknown-agent';
-    const entityType = body?.entityType || 'AGENT';
 
     // Case 1: Live benchmark prompt evaluation against an agent
     if (body?.prompt && body?.agentId) {
+      await this.assertAgentAccess(req, String(body.agentId));
       const start = Date.now();
       const { headers, userLlm, requestedMode } = await this.buildEngineHeaders(req, userId);
       const genBody = this.buildExecutionBody(
@@ -1376,13 +1809,14 @@ export class AiProxyService {
       let runId = body?.runId || `eval-${Date.now()}`;
 
       try {
-        const genRes = await fetch(
+        const genRes = await engineFetch(
           `${baseUrl}/api/agents/${encodeURIComponent(body.agentId)}/generate`,
           {
             method: 'POST',
             headers,
             body: JSON.stringify(genBody),
           },
+          120_000,
         );
         const genData = await this.safeParseResponse(genRes);
         outputText =
@@ -1397,90 +1831,138 @@ export class AiProxyService {
           status: 502,
           data: {
             success: false,
-            error: err?.message || 'Agent evaluation execution failed.',
+            error: sanitizePlatformErrorMessage(err?.message, 502),
           },
         };
       }
 
       const latencyMs = Date.now() - start;
-      const expected = String(body.expected || '').trim().toLowerCase();
-      const lowerOut = String(outputText || '').toLowerCase();
-      let computedScore = outputText.trim().length > 20 ? 0.92 : 0.45;
-      if (expected) {
-        const keywords = expected.split(/\s+/).filter((w) => w.length > 3);
-        const hits = keywords.filter((k) => lowerOut.includes(k)).length;
-        computedScore =
-          keywords.length > 0
-            ? Math.min(1, Math.max(0.3, Number((0.4 + 0.6 * (hits / keywords.length)).toFixed(2))))
-            : computedScore;
+
+      // Attempt genuine trace scoring via observability engine when traceId exists
+      let realScoreRecord: any = null;
+      if (traceId) {
+        try {
+          const triggerRes = await engineFetch(
+            `${baseUrl}/api/observability/traces/score`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                scorerName: scorerId,
+                targets: [{ traceId }],
+              }),
+            },
+            30_000,
+          );
+          if (triggerRes.ok) {
+            for (let attempt = 0; attempt < 3; attempt++) {
+              await new Promise((r) => setTimeout(r, 600));
+              const checkRes = await engineFetch(
+                `${baseUrl}/api/observability/scores?traceId=${encodeURIComponent(traceId)}&perPage=10`,
+                { headers: { 'Content-Type': 'application/json' } },
+                10_000,
+              );
+              if (checkRes.ok) {
+                const checkData = await checkRes.json();
+                const matched = (checkData?.scores || []).find(
+                  (s: any) => s.scorerId === scorerId || s.scorer?.id === scorerId,
+                );
+                if (matched) {
+                  realScoreRecord = matched;
+                  break;
+                }
+              }
+            }
+          }
+        } catch {
+          // handled cleanly below without fabricating a fake score
+        }
       }
 
-      const scorePayload = {
-        score: {
-          scorerId,
-          entityId: body.agentId,
-          entityType,
-          entity: { id: body.agentId, name: body.agentName || body.agentId },
-          runId,
-          traceId,
-          scorer: { id: scorerId, name: scorerName },
-          source: 'LIVE',
-          score: computedScore,
-          reason: expected
-            ? `Evaluated output against expected criteria using ${scorerName} (${latencyMs}ms).`
-            : `Completed live benchmark run with ${scorerName} (${latencyMs}ms).`,
-          input: body.prompt,
-          output: outputText,
-        },
-      };
-
-      const savedRes = await fetch(`${baseUrl}/api/scores`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(scorePayload),
-      }).catch(() => null);
-      const savedData = savedRes ? await this.safeParseResponse(savedRes) : null;
+      if (realScoreRecord) {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            score: realScoreRecord.score,
+            latencyMs,
+            reason: realScoreRecord.reason || `Evaluated using ${scorerName} (${latencyMs}ms).`,
+            output: outputText,
+            traceId,
+            runId,
+            scoreRecord: realScoreRecord,
+          },
+        };
+      }
 
       return {
-        status: 200,
+        status: 202,
         data: {
           success: true,
-          score: computedScore,
+          pending: true,
+          score: null,
           latencyMs,
-          reason: scorePayload.score.reason,
+          reason: traceId
+            ? `Benchmark run completed (${latencyMs}ms); scorer ${scorerName} is processing asynchronously.`
+            : `Benchmark run completed (${latencyMs}ms), but no observability trace was emitted for scorer ${scorerName}.`,
           output: outputText,
           traceId,
           runId,
-          scoreRecord: savedData?.score || scorePayload.score,
+          scoreRecord: null,
         },
       };
     }
 
     // Case 2: Score an existing trace via /api/observability/traces/score
     if (body?.traceId) {
+      await this.assertTraceOwnership(String(body.traceId), userId);
       let scoreRes: Response | null = null;
       let scoreTriggerData: any = null;
 
       try {
-        scoreRes = await fetch(`${baseUrl}/api/observability/traces/score`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            scorerName: scorerId,
-            targets: [{ traceId: body.traceId, ...(body.spanId ? { spanId: body.spanId } : {}) }],
-          }),
-        });
+        scoreRes = await engineFetch(
+          `${baseUrl}/api/observability/traces/score`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              scorerName: scorerId,
+              targets: [{ traceId: body.traceId, ...(body.spanId ? { spanId: body.spanId } : {}) }],
+            }),
+          },
+          30_000,
+        );
         scoreTriggerData = await this.safeParseResponse(scoreRes);
-      } catch {
-        scoreRes = null;
+      } catch (err: any) {
+        return {
+          status: 502,
+          data: {
+            success: false,
+            error: err?.message || 'Evaluation engine unreachable.',
+          },
+        };
       }
 
-      if (scoreRes && scoreRes.ok) {
-        await new Promise((r) => setTimeout(r, 800));
+      if (!scoreRes || !scoreRes.ok) {
+        return {
+          status: scoreRes?.status || 502,
+          data: {
+            success: false,
+            error:
+              scoreTriggerData?.error ||
+              scoreTriggerData?.message ||
+              `Scorer "${scorerName}" failed to evaluate this trace.`,
+          },
+        };
+      }
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await new Promise((r) => setTimeout(r, 600));
         try {
-          const checkRes = await fetch(
+          const checkRes = await engineFetch(
             `${baseUrl}/api/observability/scores?traceId=${encodeURIComponent(body.traceId)}&perPage=10`,
             { headers: { 'Content-Type': 'application/json' } },
+            10_000,
           );
           if (checkRes.ok) {
             const checkData = await checkRes.json();
@@ -1503,42 +1985,20 @@ export class AiProxyService {
             }
           }
         } catch {
-          // fallback below
+          // continue polling
         }
       }
 
-      const fallbackScore = {
-        score: {
-          scorerId,
-          entityId,
-          entityType,
-          entity: { id: entityId, name: body?.agentName || entityId },
-          runId: body.runId || body.traceId,
-          traceId: body.traceId,
-          spanId: body.spanId,
-          scorer: { id: scorerId, name: scorerName },
-          source: 'LIVE',
-          score: typeof body.score === 'number' ? body.score : 0.94,
-          reason: scoreTriggerData?.message || `Trace evaluated using ${scorerName}.`,
-          input: body.input,
-          output: body.output,
-        },
-      };
-
-      const savedRes = await fetch(`${baseUrl}/api/scores`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(fallbackScore),
-      }).catch(() => null);
-      const savedData = savedRes ? await this.safeParseResponse(savedRes) : null;
-
       return {
-        status: 200,
+        status: 202,
         data: {
           success: true,
-          score: fallbackScore.score.score,
-          reason: fallbackScore.score.reason,
-          scoreRecord: savedData?.score || fallbackScore.score,
+          pending: true,
+          score: null,
+          reason:
+            scoreTriggerData?.message ||
+            `Evaluation queued with ${scorerName}. Refresh scores shortly to view the computed result.`,
+          scoreRecord: null,
         },
       };
     }
@@ -1550,6 +2010,698 @@ export class AiProxyService {
         error: 'Either traceId or prompt + agentId is required for evaluation.',
       },
     };
+  }
+
+  private requireAuthUserId(req: Request): string {
+    const userId = String((req.user as any)?.id || '').trim();
+    if (!userId) {
+      throw new UnauthorizedException('Authentication required.');
+    }
+    return userId;
+  }
+
+  private buildQueryWithOverride(
+    req: Request,
+    enginePath: string,
+    overrides: Record<string, string>,
+    stripKeys: string[] = [],
+  ): string {
+    const [basePath, existingQs] = enginePath.split('?');
+    const rawUrl = req.originalUrl || req.url || '';
+    const qIdx = rawUrl.indexOf('?');
+    const params = new URLSearchParams(qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '');
+    if (existingQs) {
+      for (const [k, v] of new URLSearchParams(existingQs).entries()) {
+        if (!params.has(k)) params.set(k, v);
+      }
+    }
+    for (const k of stripKeys) params.delete(k);
+    for (const [k, v] of Object.entries(overrides)) {
+      params.set(k, v);
+    }
+    const qs = params.toString();
+    return qs ? `${basePath}?${qs}` : basePath;
+  }
+
+  private extractRecordOwnerId(record: any): string | null {
+    if (!record || typeof record !== 'object') return null;
+    const candidate =
+      record.userId ||
+      record.ownerId ||
+      record.resourceId ||
+      record.metadata?.userId ||
+      record.metadata?.ownerId ||
+      record.metadata?.['user-id'] ||
+      record.attributes?.userId ||
+      record.attributes?.['user-id'] ||
+      null;
+    const cleaned = candidate ? String(candidate).trim() : '';
+    if (!cleaned || cleaned === 'default-user' || cleaned === 'anonymous') return null;
+    return cleaned;
+  }
+
+  private canAccessSpan(span: any, userId: string): boolean {
+    const owner = this.extractRecordOwnerId(span);
+    // Strict multi-tenant isolation: users may ONLY access spans explicitly owned by their userId
+    return Boolean(owner && owner === userId);
+  }
+
+  private async assertTraceOwnership(traceId: string, userId: string): Promise<void> {
+    const baseUrl = getMastraBaseUrl();
+    const checkRes = await fetch(
+      `${baseUrl}/api/observability/traces/${encodeURIComponent(traceId)}/light`,
+      { headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000) },
+    ).catch(() => null);
+
+    if (!checkRes) {
+      throw new BadRequestException('Failed to verify trace ownership.');
+    }
+    if (checkRes.status === 404) {
+      throw new NotFoundException(`Trace "${traceId}" not found.`);
+    }
+    if (!checkRes.ok) {
+      throw new ForbiddenException(`You do not have permission to access trace "${traceId}".`);
+    }
+    const checkData = await this.safeParseResponse(checkRes);
+    const spans: any[] = Array.isArray(checkData?.spans)
+      ? checkData.spans
+      : checkData?.traceId
+        ? [checkData]
+        : [];
+    if (spans.length === 0 || !spans.some((s) => this.canAccessSpan(s, userId)) || spans.some((s) => !this.canAccessSpan(s, userId))) {
+      throw new ForbiddenException(`You do not have permission to access trace "${traceId}".`);
+    }
+  }
+
+  /**
+   * Lists observability traces strictly scoped to the authenticated user's own `userId`.
+   */
+  async listTracesScoped(req: Request, enginePath: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+
+    const method = (req.method || 'GET').toUpperCase();
+    let targetPath = enginePath;
+    if (method === 'GET') {
+      targetPath = this.buildQueryWithOverride(req, enginePath, { userId }, ['mine']);
+    } else if (req.body && typeof req.body === 'object') {
+      // Mastra `/api/observability/traces/query` and `/spans/query` use strict Zod schemas
+      // (`{ timeRange, where, ... }`) where predicates use `{ op, left: { path }, right: { literal } }`.
+      const userPredicate = {
+        op: 'eq',
+        left: { path: 'userId' },
+        right: { literal: userId },
+      };
+      const existingWhere = req.body.where;
+      const mergedWhere =
+        existingWhere && typeof existingWhere === 'object'
+          ? { op: 'and', args: [userPredicate, existingWhere] }
+          : userPredicate;
+      const cleanedBody = { ...req.body };
+      delete cleanedBody.userId;
+      delete cleanedBody.filters;
+      req.body = {
+        ...cleanedBody,
+        where: mergedWhere,
+      };
+    }
+
+    const res = await this.proxyRequest(req, targetPath, {
+      preserveQuery: method !== 'GET',
+    });
+
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      if (Array.isArray(res.data.spans)) {
+        res.data.spans = res.data.spans.filter((s: any) => this.canAccessSpan(s, userId));
+      }
+      if (Array.isArray(res.data.traces)) {
+        res.data.traces = res.data.traces.filter((t: any) => this.canAccessSpan(t, userId));
+      }
+    }
+    return res;
+  }
+
+  /**
+   * Fetches a single trace (or trace sub-resource) strictly owned by the authenticated user.
+   */
+  async getTraceScoped(req: Request, traceId: string, enginePath: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    await this.assertTraceOwnership(traceId, userId);
+
+    const res = await this.proxyRequest(req, enginePath);
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      const spans: any[] = Array.isArray(res.data.spans)
+        ? res.data.spans
+        : res.data.span
+          ? [res.data.span]
+          : res.data.traceId
+            ? [res.data]
+            : [];
+      if (spans.length > 0 && spans.some((s) => !this.canAccessSpan(s, userId))) {
+        throw new ForbiddenException(`You do not have permission to view trace "${traceId}".`);
+      }
+    }
+    return res;
+  }
+
+  /**
+   * Deletes traces strictly owned by the authenticated user.
+   */
+  async deleteTracesScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+
+    const traceIds: string[] = Array.isArray(req.body?.traceIds)
+      ? req.body.traceIds.map((id: any) => String(id).trim()).filter(Boolean)
+      : req.body?.traceId
+        ? [String(req.body.traceId).trim()]
+        : [];
+
+    if (traceIds.length === 0) {
+      throw new BadRequestException('At least one traceId is required.');
+    }
+    if (traceIds.length > 50) {
+      throw new BadRequestException('At most 50 traceIds may be deleted per request.');
+    }
+
+    const CONCURRENCY = 10;
+    for (let i = 0; i < traceIds.length; i += CONCURRENCY) {
+      await Promise.all(
+        traceIds.slice(i, i + CONCURRENCY).map((traceId) => this.assertTraceOwnership(traceId, userId)),
+      );
+    }
+    req.body = { ...(req.body ?? {}), traceIds };
+
+    return this.proxyRequest(req, '/api/observability/traces/delete');
+  }
+
+  /**
+   * Scores traces strictly owned by the authenticated user.
+   */
+  async scoreTracesScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const targets: any[] = Array.isArray(req.body?.targets) ? req.body.targets : [];
+    for (const t of targets) {
+      if (t?.traceId) {
+        await this.assertTraceOwnership(String(t.traceId), userId);
+      }
+    }
+    return this.proxyRequest(req, '/api/observability/traces/score');
+  }
+
+  /**
+   * Queries evaluation scores for a trace/run owned by the authenticated user across BOTH
+   * `/api/observability/scores?traceId=...` and `/api/scores/run/:runId`.
+   */
+  async getScoresForTraceOrRun(runOrTraceId: string, userId: string): Promise<MastraResponse> {
+    if (!userId) {
+      throw new UnauthorizedException('Authentication required to view scores.');
+    }
+
+    // Verify caller owns the referenced trace (if it exists in observability storage)
+    const baseUrl = getMastraBaseUrl();
+    const encoded = encodeURIComponent(runOrTraceId);
+    const traceCheck = await fetch(`${baseUrl}/api/observability/traces/${encoded}/light`, {
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(4000),
+    }).catch(() => null);
+
+    let traceOwnedByUser = false;
+    if (traceCheck && traceCheck.ok) {
+      const checkData = await this.safeParseResponse(traceCheck);
+      const spans: any[] = Array.isArray(checkData?.spans) ? checkData.spans : [];
+      if (spans.length > 0) {
+        if (spans.some((s) => !this.canAccessSpan(s, userId))) {
+          throw new ForbiddenException(`You do not have permission to view scores for "${runOrTraceId}".`);
+        }
+        traceOwnedByUser = true;
+      }
+    }
+
+    const [obsRes, runRes] = await Promise.all([
+      fetch(`${baseUrl}/api/observability/scores?traceId=${encoded}&perPage=50`, {
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      })
+        .then(async (r) => (r.ok ? this.safeParseResponse(r) : null))
+        .catch(() => null),
+      fetch(`${baseUrl}/api/scores/run/${encoded}`, {
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      })
+        .then(async (r) => (r.ok ? this.safeParseResponse(r) : null))
+        .catch(() => null),
+    ]);
+
+    const obsScores: any[] = Array.isArray(obsRes?.scores) ? obsRes.scores : [];
+    const runScores: any[] = Array.isArray(runRes?.scores) ? runRes.scores : [];
+
+    const seen = new Set<string>();
+    const merged: any[] = [];
+    for (const s of [...obsScores, ...runScores]) {
+      const owner = this.extractRecordOwnerId(s);
+      if (owner && owner !== userId) continue;
+      if (!owner && !traceOwnedByUser) continue;
+
+      const key = String(s?.scoreId || s?.id || `${s?.scorerId}-${s?.timestamp}-${s?.score}`);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({
+        ...s,
+        id: s?.scoreId || s?.id || key,
+        scoreId: s?.scoreId || s?.id || key,
+        scorerId: s?.scorerId || s?.scorer?.id || s?.scorerName || 'scorer',
+        score: typeof s?.score === 'number' ? s.score : Number(s?.score ?? 0),
+        reason: s?.reason || s?.metadata?.reason || null,
+        timestamp: s?.timestamp || s?.createdAt || null,
+      });
+    }
+
+    return {
+      status: 200,
+      data: {
+        scores: merged,
+        total: merged.length,
+        pagination: { total: merged.length },
+      },
+    };
+  }
+
+  async listObservabilityScoresScoped(req: Request, enginePath = '/api/observability/scores'): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const traceIdParam = typeof req.query?.traceId === 'string' ? req.query.traceId.trim() : '';
+    if (traceIdParam) {
+      await this.assertTraceOwnership(traceIdParam, userId);
+    }
+
+    const targetPath = this.buildQueryWithOverride(req, enginePath, { userId });
+    const res = await this.proxyRequest(req, targetPath, { preserveQuery: false });
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      if (Array.isArray(res.data.scores)) {
+        res.data.scores = res.data.scores.filter((s: any) => {
+          const owner = this.extractRecordOwnerId(s);
+          return owner === userId || (Boolean(traceIdParam) && !owner);
+        });
+      }
+    }
+    return res;
+  }
+
+  async createScoreScoped(req: Request, enginePath: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    if (req.body?.traceId) {
+      await this.assertTraceOwnership(String(req.body.traceId), userId);
+    }
+    if (req.body && typeof req.body === 'object') {
+      req.body = {
+        ...req.body,
+        userId,
+        metadata: {
+          ...(req.body.metadata ?? {}),
+          userId,
+          'user-id': userId,
+        },
+      };
+    }
+    return this.proxyRequest(req, enginePath);
+  }
+
+  async listFeedbackScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const targetPath = this.buildQueryWithOverride(req, '/api/observability/feedback', { userId });
+    const res = await this.proxyRequest(req, targetPath, { preserveQuery: false });
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      if (Array.isArray(res.data.feedback)) {
+        res.data.feedback = res.data.feedback.filter(
+          (f: any) => this.extractRecordOwnerId(f) === userId,
+        );
+      }
+    }
+    return res;
+  }
+
+  async createFeedbackScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    if (req.body?.traceId) {
+      await this.assertTraceOwnership(String(req.body.traceId), userId);
+    }
+    if (req.body && typeof req.body === 'object') {
+      req.body = {
+        ...req.body,
+        userId,
+        metadata: {
+          ...(req.body.metadata ?? {}),
+          userId,
+          'user-id': userId,
+        },
+      };
+    }
+    return this.proxyRequest(req, '/api/observability/feedback');
+  }
+
+  async updateFeedbackReviewStatusScoped(
+    req: Request,
+    feedbackId: string,
+  ): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const listTarget = `/api/observability/feedback?userId=${encodeURIComponent(userId)}&perPage=200`;
+    const listRes = await this.proxyRequest(req, listTarget, {
+      preserveQuery: false,
+      methodOverride: 'GET',
+    }).catch(() => null);
+    const rawItems: any[] = Array.isArray(listRes?.data?.feedback)
+      ? listRes.data.feedback
+      : Array.isArray(listRes?.data)
+        ? listRes.data
+        : [];
+    const owned = rawItems.some(
+      (f: any) =>
+        String(f?.id || f?.feedbackId || '') === String(feedbackId) &&
+        this.extractRecordOwnerId(f) === userId,
+    );
+    if (!owned) {
+      throw new ForbiddenException(
+        `You do not have permission to update feedback "${feedbackId}".`,
+      );
+    }
+    return this.proxyRequest(
+      req,
+      `/api/observability/feedback/${encodeURIComponent(feedbackId)}/review-status`,
+    );
+  }
+
+  async listLogsScoped(req: Request, enginePath: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const targetPath = this.buildQueryWithOverride(req, enginePath, { userId });
+    const res = await this.proxyRequest(req, targetPath, { preserveQuery: false });
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      if (Array.isArray(res.data.logs)) {
+        res.data.logs = res.data.logs.filter((entry: any) => this.extractRecordOwnerId(entry) === userId);
+      } else if (Array.isArray(res.data)) {
+        res.data = res.data.filter((entry: any) => this.extractRecordOwnerId(entry) === userId);
+      }
+    }
+    return res;
+  }
+
+  async listMetricsScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const targetPath = this.buildQueryWithOverride(req, '/api/observability/metrics', { userId });
+    return this.proxyRequest(req, targetPath, { preserveQuery: false });
+  }
+
+  // ── Strict Memory / Threads Isolation ──────────────────────────────────────
+
+  private async assertMemoryThreadOwnership(
+    threadId: string,
+    userId: string,
+    allowNotFound = false,
+  ): Promise<void> {
+    const baseUrl = getMastraBaseUrl();
+    const checkRes = await fetch(
+      `${baseUrl}/api/memory/threads/${encodeURIComponent(threadId)}`,
+      { headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000) },
+    ).catch(() => null);
+
+    if (!checkRes) {
+      throw new BadGatewayException('Failed to verify thread ownership. Please try again.');
+    }
+    if (checkRes.status === 404) {
+      if (allowNotFound) return;
+      throw new NotFoundException(`Thread "${threadId}" not found.`);
+    }
+    if (!checkRes.ok) {
+      throw new ForbiddenException(`You do not have permission to access thread "${threadId}".`);
+    }
+    const threadData = await this.safeParseResponse(checkRes);
+    const owner = threadData?.resourceId || threadData?.metadata?.userId || null;
+    if (!owner || String(owner) !== userId) {
+      throw new ForbiddenException(`You do not have permission to access thread "${threadId}".`);
+    }
+  }
+
+  async proxyMemoryScoped(req: Request, enginePath: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const targetPath = this.buildQueryWithOverride(req, enginePath, { resourceId: userId });
+    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+      if (enginePath === '/api/memory/save-messages') {
+        const threadIds = new Set<string>();
+        if (typeof req.body.threadId === 'string' && req.body.threadId.trim()) {
+          threadIds.add(req.body.threadId.trim());
+        }
+        if (Array.isArray(req.body.messages)) {
+          req.body.messages = req.body.messages.map((m: any) => {
+            if (m?.threadId) threadIds.add(String(m.threadId).trim());
+            return m && typeof m === 'object' ? { ...m, resourceId: userId } : m;
+          });
+        }
+        for (const tid of threadIds) {
+          await this.assertMemoryThreadOwnership(tid, userId, true);
+        }
+      } else if (enginePath === '/api/memory/messages/delete') {
+        const tid = typeof req.body.threadId === 'string' ? req.body.threadId.trim() : '';
+        if (!tid) {
+          throw new BadRequestException('threadId is required to delete memory messages.');
+        }
+        await this.assertMemoryThreadOwnership(tid, userId, false);
+      }
+
+      req.body = {
+        ...req.body,
+        resourceId: userId,
+        ...(req.body.metadata && typeof req.body.metadata === 'object'
+          ? { metadata: { ...req.body.metadata, userId } }
+          : { metadata: { userId } }),
+      };
+    }
+    const res = await this.proxyRequest(req, targetPath, { preserveQuery: false });
+    if (res.status >= 200 && res.status < 300 && res.data) {
+      const belongs = (item: any) =>
+        String(item?.resourceId || item?.metadata?.userId || '') === userId;
+      if (Array.isArray(res.data)) {
+        res.data = res.data.filter(belongs);
+      } else if (typeof res.data === 'object') {
+        if (Array.isArray(res.data.threads)) res.data.threads = res.data.threads.filter(belongs);
+        if (Array.isArray(res.data.messages)) res.data.messages = res.data.messages.filter(belongs);
+        if (Array.isArray(res.data.results)) res.data.results = res.data.results.filter(belongs);
+      }
+    }
+    return res;
+  }
+
+  async proxyMemoryThreadScoped(
+    req: Request,
+    threadId: string,
+    enginePath: string,
+  ): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    await this.assertMemoryThreadOwnership(threadId, userId, false);
+
+    const targetPath = this.buildQueryWithOverride(req, enginePath, { resourceId: userId });
+    if (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) {
+      req.body = { ...req.body, resourceId: userId };
+    }
+    return this.proxyRequest(req, targetPath, { preserveQuery: false });
+  }
+
+  // ── Strict Datasets & Experiments Isolation ────────────────────────────────
+
+  private async assertDatasetOwnership(datasetId: string, userId: string): Promise<any> {
+    const baseUrl = getMastraBaseUrl();
+    const res = await fetch(`${baseUrl}/api/datasets/${encodeURIComponent(datasetId)}`, {
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(5000),
+    }).catch(() => null);
+    if (!res) throw new BadRequestException('Failed to verify dataset ownership.');
+    if (res.status === 404) throw new NotFoundException(`Dataset "${datasetId}" not found.`);
+    if (!res.ok) throw new ForbiddenException(`You do not have permission to access dataset "${datasetId}".`);
+    const data = await this.safeParseResponse(res);
+    const dataset = data?.dataset || data?.data || data;
+    const owner = this.extractRecordOwnerId(dataset);
+    if (!owner || owner !== userId) {
+      throw new ForbiddenException(`You do not have permission to access dataset "${datasetId}".`);
+    }
+    return dataset;
+  }
+
+  async listDatasetsScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const res = await this.proxyRequest(req, '/api/datasets');
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      if (Array.isArray(res.data.datasets)) {
+        res.data.datasets = res.data.datasets.filter(
+          (d: any) => this.extractRecordOwnerId(d) === userId,
+        );
+        if (res.data.pagination) {
+          res.data.pagination = { ...res.data.pagination, total: res.data.datasets.length };
+        }
+      } else if (Array.isArray(res.data)) {
+        res.data = res.data.filter((d: any) => this.extractRecordOwnerId(d) === userId);
+      }
+    }
+    return res;
+  }
+
+  async createDatasetScoped(req: Request): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    if (req.body && typeof req.body === 'object') {
+      req.body = {
+        ...req.body,
+        metadata: {
+          ...(req.body.metadata ?? {}),
+          userId,
+          ownerId: userId,
+        },
+      };
+    }
+    return this.proxyRequest(req, '/api/datasets');
+  }
+
+  async proxyDatasetScoped(
+    req: Request,
+    datasetId: string,
+    enginePath: string,
+  ): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    await this.assertDatasetOwnership(datasetId, userId);
+    if (
+      (req.method === 'POST' || req.method === 'PATCH') &&
+      req.body &&
+      typeof req.body === 'object'
+    ) {
+      req.body = {
+        ...req.body,
+        metadata: {
+          ...(req.body.metadata ?? {}),
+          userId,
+          ownerId: userId,
+        },
+      };
+    }
+    return this.proxyRequest(req, enginePath);
+  }
+
+  async listExperimentsScoped(req: Request, enginePath = '/api/experiments'): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const [expRes, dsRes] = await Promise.all([
+      this.proxyRequest(req, enginePath),
+      this.listDatasetsScoped(req).catch(() => ({ status: 200, data: { datasets: [] } })),
+    ]);
+    const ownedDatasetIds = new Set(
+      (Array.isArray(dsRes.data?.datasets) ? dsRes.data.datasets : []).map((d: any) => String(d?.id)),
+    );
+    if (expRes.status >= 200 && expRes.status < 300 && expRes.data && typeof expRes.data === 'object') {
+      const belongsToUser = (e: any) =>
+        this.extractRecordOwnerId(e) === userId ||
+        (e?.datasetId && ownedDatasetIds.has(String(e.datasetId)));
+      if (Array.isArray(expRes.data.experiments)) {
+        expRes.data.experiments = expRes.data.experiments.filter(belongsToUser);
+      } else if (Array.isArray(expRes.data)) {
+        expRes.data = expRes.data.filter(belongsToUser);
+      }
+    }
+    return expRes;
+  }
+
+  async getExperimentScoped(req: Request, experimentId: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const res = await this.proxyRequest(req, `/api/experiments/${encodeURIComponent(experimentId)}`);
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      const exp = res.data.experiment || res.data;
+      const owner = this.extractRecordOwnerId(exp);
+      if (owner && owner !== userId) {
+        throw new ForbiddenException(`You do not have permission to access experiment "${experimentId}".`);
+      }
+      if (!owner) {
+        if (exp?.datasetId) {
+          await this.assertDatasetOwnership(String(exp.datasetId), userId);
+        } else {
+          throw new ForbiddenException(`You do not have permission to access experiment "${experimentId}".`);
+        }
+      }
+    }
+    return res;
+  }
+
+  // ── Strict Workflow Runs Isolation ─────────────────────────────────────────
+
+  async listMastraWorkflowRunsScoped(req: Request, workflowId: string): Promise<MastraResponse> {
+    const userId = this.requireAuthUserId(req);
+    const { record } = await this.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const targetPath = this.buildQueryWithOverride(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/runs`,
+      { resourceId: userId },
+    );
+    const res = await this.proxyRequest(req, targetPath, { preserveQuery: false });
+    if (res.status >= 200 && res.status < 300 && res.data && typeof res.data === 'object') {
+      if (Array.isArray(res.data.runs)) {
+        res.data.runs = res.data.runs.filter(
+          (r: any) => String(r?.resourceId || '') === userId,
+        );
+      }
+    }
+    return res;
+  }
+
+  async assertMastraWorkflowRunOwnership(
+    req: Request,
+    workflowId: string,
+    runId: string,
+  ): Promise<{ mastraId: string; runData: any }> {
+    const userId = this.requireAuthUserId(req);
+    const { record } = await this.assertWorkflowAccess(req, workflowId);
+    const mastraId = record?.mastraWorkflowId || workflowId;
+    const baseUrl = getMastraBaseUrl();
+    const res = await fetch(
+      `${baseUrl}/api/workflows/${encodeURIComponent(mastraId)}/runs/${encodeURIComponent(runId)}`,
+      { headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000) },
+    ).catch(() => null);
+    if (!res) {
+      throw new BadRequestException('Failed to verify workflow run ownership.');
+    }
+    if (res.status === 404) {
+      throw new NotFoundException(`Workflow run "${runId}" not found.`);
+    }
+    const runData = await this.safeParseResponse(res);
+    if (!res.ok) {
+      throw new ForbiddenException(`You do not have permission to access workflow run "${runId}".`);
+    }
+    const runOwner = runData?.resourceId || runData?.metadata?.userId || null;
+    if (!runOwner || String(runOwner) !== userId) {
+      throw new ForbiddenException(`You do not have permission to access workflow run "${runId}".`);
+    }
+    return { mastraId, runData };
+  }
+
+  async getMastraWorkflowRunScoped(
+    req: Request,
+    workflowId: string,
+    runId: string,
+  ): Promise<MastraResponse> {
+    const { runData } = await this.assertMastraWorkflowRunOwnership(req, workflowId, runId);
+    return { status: 200, data: runData };
+  }
+
+  async assertWorkflowRunIfProvided(req: Request, workflowId: string): Promise<void> {
+    const runId =
+      (typeof req.query?.runId === 'string' && req.query.runId.trim()) ||
+      (typeof req.body?.runId === 'string' && req.body.runId.trim()) ||
+      '';
+    if (runId) {
+      await this.assertMastraWorkflowRunOwnership(req, workflowId, runId);
+    }
+  }
+
+  async deleteMastraWorkflowRunScoped(
+    req: Request,
+    workflowId: string,
+    runId: string,
+  ): Promise<MastraResponse> {
+    const { mastraId } = await this.assertMastraWorkflowRunOwnership(req, workflowId, runId);
+    return this.proxyRequest(
+      req,
+      `/api/workflows/${encodeURIComponent(mastraId)}/runs/${encodeURIComponent(runId)}`,
+    );
   }
 
   async proxyRequest(
@@ -1568,10 +2720,26 @@ export class AiProxyService {
     }
 
     const url = `${getMastraBaseUrl()}${targetPath}`;
-    const method = req.method;
-    const userId = (req.user as any)?.id || (req.headers['x-user-id'] as string) || 'default-user';
+    const method = (options.methodOverride || req.method || 'GET').toUpperCase();
+    // Strictly bind identity to JWT user (never trust client-supplied x-user-id header)
+    const userId = String((req.user as any)?.id || '');
 
-    const { headers, userLlm, requestedMode } = await this.buildEngineHeaders(req, userId);
+    const isReadOnlyProxy =
+      (method === 'GET' || method === 'HEAD' || method === 'DELETE') &&
+      !options.injectRequestContext;
+
+    let headers: Record<string, string>;
+    let userLlm: any = null;
+    let requestedMode: string | undefined;
+
+    if (isReadOnlyProxy) {
+      headers = this.buildLightweightHeaders(req, userId);
+    } else {
+      const built = await this.buildEngineHeaders(req, userId);
+      headers = built.headers;
+      userLlm = built.userLlm;
+      requestedMode = built.requestedMode;
+    }
 
     const rawBody = method !== 'GET' && method !== 'HEAD' ? req.body : undefined;
     let forwardBody = rawBody;
@@ -1585,10 +2753,10 @@ export class AiProxyService {
         method,
         headers,
         body: forwardBody !== undefined ? JSON.stringify(forwardBody) : undefined,
-        ...(options.timeoutMs ? { signal: AbortSignal.timeout(options.timeoutMs) } : {}),
+        signal: AbortSignal.timeout(options.timeoutMs ?? 60_000),
       });
-    } catch (err: any) {
-      throw new BadRequestException(`Failed to reach Platform Engine: ${err.message}`);
+    } catch {
+      throw new BadGatewayException('Platform Engine is temporarily unavailable. Please try again.');
     }
 
     if (options.invalidateAgents && response.ok) {
@@ -1599,6 +2767,14 @@ export class AiProxyService {
     }
 
     const data = await this.safeParseResponse(response);
+    if (response.status >= 400 && data && typeof data === 'object') {
+      if (typeof data.error === 'string') {
+        data.error = sanitizePlatformErrorMessage(data.error, response.status);
+      }
+      if (typeof data.message === 'string') {
+        data.message = sanitizePlatformErrorMessage(data.message, response.status);
+      }
+    }
     return { status: response.status, data };
   }
 
@@ -1606,7 +2782,7 @@ export class AiProxyService {
     path: string,
   ): Promise<{ status: number; contentType: string; buffer: Buffer | null }> {
     const url = `${getMastraBaseUrl()}${path}`;
-    const response = await fetch(url);
+    const response = await fetch(url, { signal: AbortSignal.timeout(15_000) });
     const contentType = response.headers.get('content-type') || 'application/octet-stream';
     if (!response.ok) {
       return { status: response.status, contentType, buffer: null };

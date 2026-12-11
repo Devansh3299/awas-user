@@ -6,9 +6,10 @@ import { AuthModule } from '../auth/auth.module';
 import { TokensModule } from '../tokens/tokens.module';
 import { AgentsModule } from '../agents/agents.module';
 import { WorkflowsModule } from '../workflows/workflows.module';
+import { UsageModule } from '../usage/usage.module';
 
 @Module({
-  imports: [PrismaModule, AuthModule, TokensModule, AgentsModule, WorkflowsModule],
+  imports: [PrismaModule, AuthModule, TokensModule, AgentsModule, WorkflowsModule, UsageModule],
   controllers: [AiProxyController],
   providers: [AiProxyService],
   exports: [AiProxyService],

@@ -16,25 +16,34 @@ model User {
   jobTitle         String?
   bio              String?
   avatarUrl        String?
-  twoFactorEnabled Boolean?        @default(false)
-  tokenBalance     Int             @default(100)
-  organizationId   String?         @db.ObjectId
-  organization     Organization?   @relation(fields: [organizationId], references: [id])
-  settings         UserSettings?
-  apiTokens        ApiToken[]
-  workflows        Workflow[]
-  workflowRuns     WorkflowRun[]
-  marketplaceItems MarketplaceItem[]
-  agents           Agent[]
-  refreshToken     String?
-  createdAt        DateTime        @default(now())
-  updatedAt        DateTime?       @default(now()) @updatedAt
-  modelConfigs     ModelConfig[]
-  llmConnections   LlmConnection[]
-  toolConnections  ToolConnection[]
-  automations      Automation[]
-  automationsSeeded Boolean?       @default(false)
-  chatThreads      ChatThread[]
+  twoFactorEnabled     Boolean?              @default(false)
+  tokenBalance         Int                   @default(1000)
+  organizationId       String?               @db.ObjectId
+  organization         Organization?         @relation(fields: [organizationId], references: [id])
+  settings             UserSettings?
+  apiTokens            ApiToken[]
+  workflows            Workflow[]
+  workflowRuns         WorkflowRun[]
+  marketplaceItems     MarketplaceItem[]
+  agents               Agent[]
+  refreshToken         String?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime?             @default(now()) @updatedAt
+  modelConfigs         ModelConfig[]
+  llmConnections       LlmConnection[]
+  toolConnections      ToolConnection[]
+  automations          Automation[]
+  automationsSeeded    Boolean?              @default(false)
+  chatThreads          ChatThread[]
+  envVars              EnvVar[]
+  usageEvents          UsageEvent[]
+  billingSubscription  BillingSubscription?
+  paymentMethods       PaymentMethod[]
+  invoices             Invoice[]
+  creditTransactions   CreditTransaction[]
+  marketplacePurchases MarketplacePurchase[]
+  marketplaceReviews   MarketplaceReview[]
+  resources            Resource[]
 }
 
 type AgentOwnerInfo {
@@ -88,7 +97,7 @@ model ModelConfig {
   user       User      @relation(fields: [userId], references: [id])
   /// Provider identifier: 'groq' | 'gemini' | 'ollama' | 'openai' | 'lm-studio'
   providerId String
-  /// API key — stored as base64-encoded string for basic obfuscation
+  /// API key — encrypted at rest with AES-256-GCM
   apiKey     String?
   /// Custom base URL (Ollama host, Azure OpenAI endpoint, LM Studio URL)
   baseUrl    String?
@@ -119,7 +128,7 @@ model LlmConnection {
   providerId      String
   /// Friendly display name, e.g. "LM Studio (127.0.0.1:1234)"
   name            String?
-  /// API key — stored as base64-encoded string
+  /// API key — encrypted at rest with AES-256-GCM
   apiKey          String?
   /// Custom base URL (e.g. 'http://127.0.0.1:1234/v1')
   baseUrl         String?
@@ -186,6 +195,7 @@ model Workflow {
   createdAt        DateTime                @default(now())
   updatedAt        DateTime                @updatedAt
 
+  @@index([userId])
   @@index([mastraWorkflowId])
   @@index([ownerId])
   @@index([organizationId])
@@ -216,6 +226,8 @@ model UserSettings {
   // Execution Defaults (Cloud vs Local dual execution)
   defaultExecutionMode String   @default("cloud") // "cloud" | "local"
   defaultModelId       String   @default("google/gemini-2.5-flash")
+  selectedProvider     String?
+  customModels         Json?
   temperature          Float    @default(0.7)
   maxTokens            Int      @default(2048)
   // Notifications
@@ -263,6 +275,8 @@ model ApiToken {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  @@index([tokenHash])
+  @@index([userId])
   @@map("apiToken")
 }
 
@@ -273,8 +287,8 @@ model ToolConnection {
   toolId     String    // 'github', 'slack', 'google-sheets', 'exa', etc.
   name       String?
   type       String?   @default("Agent App") // "Agent App" | "MCP" | "LLM Provider"
-  token      String?   // base64 encoded
-  apiKey     String?   // base64 encoded
+  token      String?   // AES-256-GCM encrypted
+  apiKey     String?   // AES-256-GCM encrypted
   config     Json?     // custom parameters like repoOwner, repoName, orgId
   status     String    @default("Configured")
   lastTested DateTime?
@@ -306,6 +320,7 @@ model MarketplaceItem {
   createdAt   DateTime  @default(now())
   updatedAt   DateTime  @updatedAt
 
+  @@index([type, isPublished, updatedAt])
   @@map("marketplaceItem")
 }
 
@@ -337,6 +352,9 @@ model Automation {
   createdAt     DateTime        @default(now())
   updatedAt     DateTime        @updatedAt
 
+  @@index([userId, createdAt])
+  @@index([status, trigger, nextRunAt])
+  @@index([webhookUrl])
   @@map("automation")
 }
 
@@ -353,6 +371,7 @@ model AutomationRun {
   startedAt     DateTime   @default(now())
   completedAt   DateTime?
 
+  @@index([automationId, startedAt])
   @@map("automationRun")
 }
 
@@ -391,6 +410,8 @@ model ChatMessage {
   createdAt    DateTime    @default(now())
 
   @@index([chatThreadId])
+  @@index([chatThreadId, createdAt])
+  @@index([chatThreadId, messageId])
   @@map("chatMessage")
 }
 
@@ -421,6 +442,7 @@ model WorkflowRun {
 
   @@index([userId])
   @@index([userId, workflowId])
+  @@index([userId, startedAt])
   @@map("workflowRun")
 }
 
@@ -445,4 +467,165 @@ model AgentUpdateRequest {
   @@index([mastraAgentId])
   @@index([workflowId])
   @@map("agentUpdateRequest")
+}
+
+model EnvVar {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String   @db.ObjectId
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key            String
+  encryptedValue String
+  scope          String   @default("Global") // "Global" | "Production" | "Development"
+  tags           String[] @default([])
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([userId, key, scope])
+  @@index([userId])
+  @@map("envVar")
+}
+
+model UsageEvent {
+  id               String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId           String   @db.ObjectId
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  entityType       String   // "agent" | "workflow" | "automation" | "tool"
+  entityId         String
+  entityName       String
+  provider         String?
+  modelId          String?
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  latencyMs        Int      @default(0)
+  costUsd          Float    @default(0)
+  status           String   @default("Success") // "Success" | "Failed"
+  createdAt        DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, entityId])
+  @@map("usageEvent")
+}
+
+model BillingSubscription {
+  id                 String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId             String   @unique @db.ObjectId
+  user               User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  planId             String   @default("starter") // "starter" | "pro" | "enterprise"
+  status             String   @default("active") // "active" | "canceled"
+  monthlyPriceUsd    Float    @default(0)
+  monthlyTokenQuota  Int      @default(100000)
+  currentPeriodStart DateTime @default(now())
+  currentPeriodEnd   DateTime
+  cancelAtPeriodEnd  Boolean  @default(false)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@map("billingSubscription")
+}
+
+model PaymentMethod {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  brand     String   // "Visa" | "Mastercard" | "Amex"
+  last4     String
+  expMonth  Int
+  expYear   Int
+  holder    String?
+  isDefault Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId])
+  @@map("paymentMethod")
+}
+
+model Invoice {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  invoiceNumber String   @unique
+  userId        String   @db.ObjectId
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  description   String
+  periodLabel   String
+  amountUsd     Float
+  status        String   @default("Paid") // "Paid" | "Open" | "Void"
+  issuedAt      DateTime @default(now())
+  lineItems     Json     @default("[]")
+  createdAt     DateTime @default(now())
+
+  @@index([userId, issuedAt])
+  @@index([userId, createdAt])
+  @@map("invoice")
+}
+
+model CreditTransaction {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId       String   @db.ObjectId
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type         String   // "grant" | "topup" | "purchase" | "usage" | "plan_upgrade"
+  amount       Int
+  balanceAfter Int
+  description  String
+  referenceId  String?
+  createdAt    DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@map("creditTransaction")
+}
+
+model MarketplacePurchase {
+  id             String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId         String   @db.ObjectId
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  itemId         String
+  itemType       String   // "agent" | "workflow"
+  itemName       String
+  amountUsd      Float
+  creditsCharged Int      @default(0)
+  paymentMethod  String   // "credits" | "card"
+  invoiceId      String?  @db.ObjectId
+  purchasedAt    DateTime @default(now())
+
+  @@unique([userId, itemId])
+  @@index([userId])
+  @@map("marketplacePurchase")
+}
+
+model MarketplaceReview {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  itemId    String
+  itemType  String   // "agent" | "workflow"
+  rating    Int      // 1..5
+  comment   String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([userId, itemId])
+  @@index([itemId])
+  @@map("marketplaceReview")
+}
+
+model Resource {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  slug         String   @unique
+  title        String
+  description  String
+  category     String   // "guide" | "api" | "tutorial" | "community"
+  readTime     String   @default("5 min read")
+  featured     Boolean  @default(false)
+  url          String?
+  content      String   @default("")
+  isSystem     Boolean  @default(false)
+  userId       String?  @db.ObjectId
+  user         User?    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  bookmarkedBy String[] @default([])
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([category])
+  @@index([userId])
+  @@map("resource")
 }

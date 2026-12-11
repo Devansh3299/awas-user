@@ -7,6 +7,7 @@ import { SignupDto } from './dto/signup.dto';
 import { LoginDto } from './dto/login.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { OptionalJwtAuthGuard } from './optional-jwt-auth.guard';
+import { RateLimit, RateLimitGuard } from '../common/rate-limit.guard';
 
 const REFRESH_COOKIE = 'refresh_token';
 const BASE_COOKIE_OPTS = {
@@ -24,11 +25,15 @@ const COOKIE_OPTS = {
 export class AuthController {
   constructor(private authService: AuthService) {}
 
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'auth:signup' })
   @Post('signup')
   async signup(@Body() dto: SignupDto) {
-    return this.authService.signup(dto.email, dto.password, dto.role, dto.name);
+    return this.authService.signup(dto.email, dto.password, 'user', dto.name);
   }
 
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'auth:login' })
   @Post('login')
   async login(@Body() dto: LoginDto, @Response({ passthrough: true }) res: any) {
     const user = await this.authService.validateUser(dto.email, dto.password);
@@ -37,13 +42,21 @@ export class AuthController {
     const result = await this.authService.login(user);
     res.cookie(REFRESH_COOKIE, result.refresh_token, COOKIE_OPTS);
 
-    return { access_token: result.access_token, user: result.user };
+    return {
+      access_token: result.access_token,
+      user: result.user,
+      organization: result.organization,
+    };
   }
 
+  @UseGuards(RateLimitGuard)
+  @RateLimit({ windowMs: 60_000, max: 30, keyPrefix: 'auth:refresh' })
   @Post('refresh')
   async refresh(@Request() req: any) {
     const rawToken = req.cookies?.[REFRESH_COOKIE];
-    if (!rawToken) throw new UnauthorizedException('No refresh token cookie');
+    if (typeof rawToken !== 'string' || !rawToken) {
+      throw new UnauthorizedException('No refresh token cookie');
+    }
 
     // Cookie stores "userId:rawHex"
     const [uid, ...rest] = rawToken.split(':');
@@ -77,7 +90,7 @@ export class AuthController {
   @UseGuards(JwtAuthGuard)
   @Get('profile')
   getProfile(@Request() req: any) {
-    return req.user;
+    return this.authService.getProfile(req.user.id);
   }
 }
 

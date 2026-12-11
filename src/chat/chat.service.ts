@@ -250,16 +250,20 @@ export class ChatService {
         },
       });
 
+      const threadUpdateData: Record<string, any> = { updatedAt: new Date() };
       // If this is the first user message and the thread still has a generic name, give it a helpful title
       if (dto.role === 'user' && dto.content && (!thread.title || thread.title === 'New Chat')) {
         const smartTitle = dto.content.trim().slice(0, 48);
         if (smartTitle) {
-          await this.chatThreadModel.update({
-            where: { id: thread.id },
-            data: { title: smartTitle },
-          });
+          threadUpdateData.title = smartTitle;
         }
       }
+      await this.chatThreadModel.update({
+        where: { id: thread.id },
+        data: threadUpdateData,
+      });
+
+      return savedMsg;
     }
 
     // Touch thread updatedAt
@@ -269,6 +273,59 @@ export class ChatService {
     });
 
     return savedMsg;
+  }
+
+  /**
+   * Update feedback ('positive' | 'negative' | null) on a persisted message.
+   */
+  async updateMessageFeedback(
+    userId: string,
+    threadId: string,
+    messageId: string,
+    feedback: string | null,
+  ) {
+    const thread = await this.chatThreadModel.findFirst({
+      where: { threadId, userId },
+    });
+
+    if (!thread) {
+      throw new NotFoundException(`Chat thread '${threadId}' not found.`);
+    }
+
+    const normalizedFeedback =
+      feedback === 'positive' || feedback === 'negative' ? feedback : null;
+
+    let existingMsg = await this.chatMessageModel.findFirst({
+      where: {
+        chatThreadId: thread.id,
+        messageId,
+      },
+    });
+
+    if (!existingMsg && /^[a-f0-9]{24}$/i.test(messageId)) {
+      existingMsg = await this.chatMessageModel.findFirst({
+        where: {
+          chatThreadId: thread.id,
+          id: messageId,
+        },
+      });
+    }
+
+    if (!existingMsg) {
+      throw new NotFoundException(`Message '${messageId}' not found in thread '${threadId}'.`);
+    }
+
+    const updated = await this.chatMessageModel.update({
+      where: { id: existingMsg.id },
+      data: { feedback: normalizedFeedback },
+    });
+
+    return {
+      ok: true,
+      id: updated.id,
+      messageId: updated.messageId,
+      feedback: updated.feedback,
+    };
   }
 
   /**
@@ -338,33 +395,61 @@ export class ChatService {
       });
     }
 
-    // Upsert messages
-    const incomingMessages = dto.messages || [];
-    for (const msg of incomingMessages) {
-      const msgId = msg.id || msg.messageId || `msg-${randomUUID()}`;
-      const existing = await this.chatMessageModel.findFirst({
+    // Batch-upsert messages (1 read + 1 bulk createMany + chunked updates; dedupe duplicate messageIds in batch)
+    const dedupedIncoming = new Map<string, any>();
+    for (const msg of dto.messages || []) {
+      const resolvedMsgId = msg.id || msg.messageId || `msg-${randomUUID()}`;
+      dedupedIncoming.set(resolvedMsgId, { ...msg, resolvedMsgId });
+    }
+    const incomingMessages = Array.from(dedupedIncoming.values());
+
+    if (incomingMessages.length > 0) {
+      const incomingIds = incomingMessages.map((m) => m.resolvedMsgId);
+      const existingList = await this.chatMessageModel.findMany({
         where: {
           chatThreadId: thread.id,
-          messageId: msgId,
+          messageId: { in: incomingIds },
         },
       });
+      const existingByMsgId = new Map<string, any>(
+        existingList.map((e: any) => [e.messageId, e]),
+      );
 
-      if (existing) {
-        await this.chatMessageModel.update({
-          where: { id: existing.id },
-          data: {
-            content: msg.content ?? existing.content,
-            reasoning: msg.reasoning ?? existing.reasoning,
-            toolCalls: msg.toolCalls ?? existing.toolCalls,
-            usage: msg.usage ?? existing.usage,
-            feedback: msg.feedback ?? existing.feedback,
-            metadata: msg.metadata ?? existing.metadata,
-          },
-        });
-      } else {
-        await this.chatMessageModel.create({
-          data: {
-            messageId: msgId,
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+
+      for (const msg of incomingMessages) {
+        const existing = existingByMsgId.get(msg.resolvedMsgId);
+        if (existing) {
+          const nextContent = msg.content ?? existing.content;
+          const nextReasoning = msg.reasoning ?? existing.reasoning;
+          const nextToolCalls = msg.toolCalls ?? existing.toolCalls;
+          const nextUsage = msg.usage ?? existing.usage;
+          const nextFeedback = msg.feedback ?? existing.feedback;
+          const nextMetadata = msg.metadata ?? existing.metadata;
+          const changed =
+            nextContent !== existing.content ||
+            nextReasoning !== existing.reasoning ||
+            nextFeedback !== existing.feedback ||
+            JSON.stringify(nextToolCalls) !== JSON.stringify(existing.toolCalls) ||
+            JSON.stringify(nextUsage) !== JSON.stringify(existing.usage) ||
+            JSON.stringify(nextMetadata) !== JSON.stringify(existing.metadata);
+          if (changed) {
+            toUpdate.push({
+              id: existing.id,
+              data: {
+                content: nextContent,
+                reasoning: nextReasoning,
+                toolCalls: nextToolCalls,
+                usage: nextUsage,
+                feedback: nextFeedback,
+                metadata: nextMetadata,
+              },
+            });
+          }
+        } else {
+          toCreate.push({
+            messageId: msg.resolvedMsgId,
             chatThreadId: thread.id,
             role: msg.role || 'user',
             content: msg.content || '',
@@ -374,8 +459,22 @@ export class ChatService {
             feedback: msg.feedback || null,
             metadata: msg.metadata || null,
             createdAt: msg.timestamp ? new Date(msg.timestamp) : new Date(),
-          },
-        });
+          });
+        }
+      }
+
+      if (toCreate.length > 0) {
+        await this.chatMessageModel.createMany({ data: toCreate });
+      }
+      if (toUpdate.length > 0) {
+        const CHUNK_SIZE = 10;
+        for (let i = 0; i < toUpdate.length; i += CHUNK_SIZE) {
+          await Promise.all(
+            toUpdate
+              .slice(i, i + CHUNK_SIZE)
+              .map((u) => this.chatMessageModel.update({ where: { id: u.id }, data: u.data })),
+          );
+        }
       }
     }
 
