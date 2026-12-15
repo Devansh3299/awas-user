@@ -11,7 +11,10 @@ model User {
   id               String          @id @default(auto()) @map("_id") @db.ObjectId
   email            String          @unique
   passwordHash     String
-  role             String          @default("user")
+  role                 String                @default("user")
+  staffRole            String?               // "admin" | "support" | "marketing" | "product"
+  lastLoginAt          DateTime?
+  lastActiveAt         DateTime?
   name             String?
   jobTitle         String?
   bio              String?
@@ -44,6 +47,18 @@ model User {
   marketplacePurchases MarketplacePurchase[]
   marketplaceReviews   MarketplaceReview[]
   resources            Resource[]
+  loginEvents          LoginEvent[]
+  staffSessions        StaffSession[]
+  adminNotesAbout      AdminNote[]           @relation("AdminNoteTarget")
+  adminNotesAuthored   AdminNote[]           @relation("AdminNoteAuthor")
+  auditLogs            AuditLog[]
+  itemEvents           ItemEvent[]
+
+  @@index([staffRole])
+  @@index([createdAt])
+  @@index([lastActiveAt])
+  @@index([lastLoginAt])
+  @@index([organizationId])
 }
 
 type AgentOwnerInfo {
@@ -372,6 +387,7 @@ model AutomationRun {
   completedAt   DateTime?
 
   @@index([automationId, startedAt])
+  @@index([startedAt])
   @@map("automationRun")
 }
 
@@ -412,6 +428,8 @@ model ChatMessage {
   @@index([chatThreadId])
   @@index([chatThreadId, createdAt])
   @@index([chatThreadId, messageId])
+  @@index([role, createdAt])
+  @@index([createdAt])
   @@map("chatMessage")
 }
 
@@ -443,6 +461,8 @@ model WorkflowRun {
   @@index([userId])
   @@index([userId, workflowId])
   @@index([userId, startedAt])
+  @@index([createdAt])
+  @@index([status, createdAt])
   @@map("workflowRun")
 }
 
@@ -466,6 +486,7 @@ model AgentUpdateRequest {
   @@index([requesterId])
   @@index([mastraAgentId])
   @@index([workflowId])
+  @@index([status, createdAt])
   @@map("agentUpdateRequest")
 }
 
@@ -504,6 +525,9 @@ model UsageEvent {
 
   @@index([userId, createdAt])
   @@index([userId, entityId])
+  @@index([entityType, createdAt])
+  @@index([status, createdAt])
+  @@index([createdAt])
   @@map("usageEvent")
 }
 
@@ -628,4 +652,86 @@ model Resource {
   @@index([category])
   @@index([userId])
   @@map("resource")
+}
+
+/// Recorded authentication sign-in events for CRM audit and recency analytics.
+model LoginEvent {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  method    String   @default("password") // "password" | "crm_password" | "refresh"
+  ip        String?
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([createdAt])
+  @@map("loginEvent")
+}
+
+/// Separate opaque refresh-token sessions for CRM staff access.
+model StaffSession {
+  id        String    @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String    @db.ObjectId
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String
+  ip        String?
+  userAgent String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+  @@map("staffSession")
+}
+
+/// Internal staff-authored notes attached to a user account in the CRM.
+model AdminNote {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  user      User     @relation("AdminNoteTarget", fields: [userId], references: [id], onDelete: Cascade)
+  authorId  String   @db.ObjectId
+  author    User     @relation("AdminNoteAuthor", fields: [authorId], references: [id], onDelete: Cascade)
+  body      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([userId, createdAt])
+  @@map("adminNote")
+}
+
+/// Immutable audit trail of privileged CRM staff actions.
+model AuditLog {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  actorId    String   @db.ObjectId
+  actor      User     @relation(fields: [actorId], references: [id], onDelete: Cascade)
+  action     String   // "auth.login" | "user.view" | "users.export" | "note.create" | "note.delete" | "staff.update"
+  targetType String?
+  targetId   String?
+  meta       Json?
+  ip         String?
+  createdAt  DateTime @default(now())
+
+  @@index([actorId, createdAt])
+  @@index([action, createdAt])
+  @@index([createdAt])
+  @@map("auditLog")
+}
+
+/// Install, uninstall, publish, and unpublish history for agents and workflows.
+model ItemEvent {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String   @db.ObjectId
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  action    String   // "install" | "uninstall" | "publish" | "unpublish"
+  itemType  String   // "agent" | "workflow"
+  itemId    String
+  itemName  String?
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([itemType, action, createdAt])
+  @@index([createdAt])
+  @@map("itemEvent")
 }

@@ -5,6 +5,7 @@ import { WorkflowMetadataService } from './workflow-metadata.service';
 import { CreateWorkflowDto } from './dto/create-workflow.dto';
 import { UpdateWorkflowDto } from './dto/update-workflow.dto';
 import { CreateWorkflowRunDto } from './dto/create-workflow-run.dto';
+import { touchUserLastActive } from '../admin/admin-activity.util';
 
 const LEGACY_TEMPLATE_WORKFLOW_NAMES = new Set([
   'text to image generation pipeline',
@@ -287,6 +288,7 @@ export class WorkflowsService {
       update: data,
       create: { runId, ...data },
     });
+    void touchUserLastActive(this.prisma, userId);
     return this.serializeRun(run, resolvedWorkflowName);
   }
 

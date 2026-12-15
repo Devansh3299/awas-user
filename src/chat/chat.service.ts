@@ -4,6 +4,7 @@ import { CreateThreadDto } from './dto/create-thread.dto';
 import { CreateMessageDto } from './dto/create-message.dto';
 import { SyncThreadDto } from './dto/sync-chat.dto';
 import { randomUUID } from 'crypto';
+import { touchUserLastActive } from '../admin/admin-activity.util';
 
 @Injectable()
 export class ChatService {
@@ -251,6 +252,9 @@ export class ChatService {
       });
 
       const threadUpdateData: Record<string, any> = { updatedAt: new Date() };
+      if (dto.role === 'user') {
+        void touchUserLastActive(this.prisma, userId);
+      }
       // If this is the first user message and the thread still has a generic name, give it a helpful title
       if (dto.role === 'user' && dto.content && (!thread.title || thread.title === 'New Chat')) {
         const smartTitle = dto.content.trim().slice(0, 48);
@@ -465,6 +469,9 @@ export class ChatService {
 
       if (toCreate.length > 0) {
         await this.chatMessageModel.createMany({ data: toCreate });
+        if (toCreate.some((m) => m.role === 'user')) {
+          void touchUserLastActive(this.prisma, userId);
+        }
       }
       if (toUpdate.length > 0) {
         const CHUNK_SIZE = 10;

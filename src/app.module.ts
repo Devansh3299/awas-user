@@ -19,6 +19,7 @@ import { EnvVarsModule } from './env-vars/env-vars.module';
 import { UsageModule } from './usage/usage.module';
 import { BillingModule } from './billing/billing.module';
 import { ResourcesModule } from './resources/resources.module';
+import { AdminModule } from './admin/admin.module';
 
 @Module({
   imports: [
@@ -40,6 +41,7 @@ import { ResourcesModule } from './resources/resources.module';
     UsageModule,
     BillingModule,
     ResourcesModule,
+    AdminModule,
   ],
   controllers: [AppController],
   providers: [AppService],

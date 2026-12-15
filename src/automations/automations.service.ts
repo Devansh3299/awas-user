@@ -17,6 +17,7 @@ import { TriggerAutomationDto, RecordAutomationRunDto } from './dto/trigger-auto
 import { computeNextCronDate } from './cron.util';
 import { isValidObjectId } from '../common/object-id.util';
 import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
+import { touchUserLastActive } from '../admin/admin-activity.util';
 import * as crypto from 'crypto';
 
 export { computeNextCronDate };
@@ -537,6 +538,9 @@ export class AutomationsService implements OnModuleInit, OnModuleDestroy {
         completedAt: new Date(),
       },
     });
+    if (effectiveTriggerSource === 'manual') {
+      void touchUserLastActive(this.prisma, userId);
+    }
 
     const updatedRuns = (automation.runs || 0) + 1;
     const updatedSuccessRuns = (automation.successRuns || 0) + (isSuccess ? 1 : 0);

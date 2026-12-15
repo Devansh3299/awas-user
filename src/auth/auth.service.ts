@@ -5,6 +5,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import * as bcrypt from 'bcrypt';
 import { randomBytes } from 'crypto';
 import { isValidObjectId } from '../common/object-id.util';
+import { recordLoginEvent } from '../admin/admin-activity.util';
 
 @Injectable()
 export class AuthService {
@@ -43,7 +44,7 @@ export class AuthService {
     };
   }
 
-  async login(user: any) {
+  async login(user: any, meta?: { ip?: string | null; userAgent?: string | null }) {
     const payload = { email: user.email, sub: user.id, role: user.role };
     const access_token = this.jwtService.sign(payload);
 
@@ -76,6 +77,13 @@ export class AuthService {
 
     // Embed userId so the refresh endpoint can look up the user without a DB scan
     const refresh_token = `${user.id}:${rawRefreshToken}`;
+
+    await recordLoginEvent(this.prisma, {
+      userId: user.id,
+      method: 'password',
+      ip: meta?.ip ?? null,
+      userAgent: meta?.userAgent ?? null,
+    });
 
     return {
       access_token,

@@ -8,6 +8,7 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { isValidObjectId } from '../agents/agent-metadata.service';
 import { getMastraBaseUrl } from '../config/mastra.config';
+import { recordItemEvent } from '../admin/admin-activity.util';
 
 export interface UpsertWorkflowMetadataInput {
   mastraWorkflowId?: string | null;
@@ -429,6 +430,14 @@ export class WorkflowMetadataService {
       })
       .catch(() => { });
 
+    void recordItemEvent(this.prisma, {
+      userId,
+      action: shouldPublish ? 'publish' : 'unpublish',
+      itemType: 'workflow',
+      itemId: updated.workflowId,
+      itemName: updated.name,
+    });
+
     return updated;
   }
 
@@ -704,6 +713,14 @@ export class WorkflowMetadataService {
 
     await this.syncWorkflowAgentsToUserInstalledBy(updated, installer);
 
+    void recordItemEvent(this.prisma, {
+      userId,
+      action: 'install',
+      itemType: 'workflow',
+      itemId: record.workflowId,
+      itemName: record.name,
+    });
+
     return { success: true, alreadyInstalled: false, workflow: updated };
   }
 
@@ -732,6 +749,14 @@ export class WorkflowMetadataService {
           set: filtered,
         },
       },
+    });
+
+    void recordItemEvent(this.prisma, {
+      userId,
+      action: 'uninstall',
+      itemType: 'workflow',
+      itemId: record.workflowId,
+      itemName: record.name,
     });
 
     return {

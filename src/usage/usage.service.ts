@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { touchUserLastActive } from '../admin/admin-activity.util';
 
 export interface RecordUsageInput {
   userId?: string | null;
@@ -53,6 +54,9 @@ export class UsageService {
           status: input.status || 'Success',
         },
       });
+      if (input.entityType !== 'automation') {
+        await touchUserLastActive(this.prisma, input.userId);
+      }
     } catch {
       // Usage recording must never block execution
     }

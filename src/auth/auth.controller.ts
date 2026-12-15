@@ -8,6 +8,7 @@ import { LoginDto } from './dto/login.dto';
 import { JwtAuthGuard } from './jwt-auth.guard';
 import { OptionalJwtAuthGuard } from './optional-jwt-auth.guard';
 import { RateLimit, RateLimitGuard } from '../common/rate-limit.guard';
+import { extractClientIp, extractUserAgent } from '../admin/admin.helpers';
 
 const REFRESH_COOKIE = 'refresh_token';
 const BASE_COOKIE_OPTS = {
@@ -35,11 +36,14 @@ export class AuthController {
   @UseGuards(RateLimitGuard)
   @RateLimit({ windowMs: 60_000, max: 20, keyPrefix: 'auth:login' })
   @Post('login')
-  async login(@Body() dto: LoginDto, @Response({ passthrough: true }) res: any) {
+  async login(@Body() dto: LoginDto, @Request() req: any, @Response({ passthrough: true }) res: any) {
     const user = await this.authService.validateUser(dto.email, dto.password);
     if (!user) throw new UnauthorizedException('Invalid credentials');
 
-    const result = await this.authService.login(user);
+    const result = await this.authService.login(user, {
+      ip: extractClientIp(req),
+      userAgent: extractUserAgent(req),
+    });
     res.cookie(REFRESH_COOKIE, result.refresh_token, COOKIE_OPTS);
 
     return {

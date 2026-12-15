@@ -6,6 +6,7 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { recordItemEvent } from '../admin/admin-activity.util';
 
 export const SYSTEM_AGENT_IDS = new Set([
   'agent-builder-agent',
@@ -391,6 +392,14 @@ export class AgentMetadataService {
       .deleteMany({ where: { itemId: updated.mastraAgentId, type: 'agent' } })
       .catch(() => {});
 
+    void recordItemEvent(this.prisma, {
+      userId,
+      action: shouldPublish ? 'publish' : 'unpublish',
+      itemType: 'agent',
+      itemId: updated.mastraAgentId,
+      itemName: updated.name,
+    });
+
     return updated;
   }
 
@@ -451,6 +460,14 @@ export class AgentMetadataService {
       },
     });
 
+    void recordItemEvent(this.prisma, {
+      userId,
+      action: 'install',
+      itemType: 'agent',
+      itemId: record.mastraAgentId,
+      itemName: record.name,
+    });
+
     return { success: true, alreadyInstalled: false, agent: updated };
   }
 
@@ -479,6 +496,14 @@ export class AgentMetadataService {
           set: filtered,
         },
       },
+    });
+
+    void recordItemEvent(this.prisma, {
+      userId,
+      action: 'uninstall',
+      itemType: 'agent',
+      itemId: record.mastraAgentId,
+      itemName: record.name,
     });
 
     return {

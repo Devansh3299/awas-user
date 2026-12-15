@@ -21,11 +21,18 @@ async function bootstrap() {
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const configuredCrmOrigins = (process.env.CRM_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   app.enableCors({
     origin: (origin, callback) => {
       // Allow non-browser / server-to-server requests with no Origin header
       if (!origin) return callback(null, true);
+      if (configuredCrmOrigins.includes(origin)) {
+        return callback(null, true);
+      }
       if (configuredOrigins.length > 0) {
         return callback(null, configuredOrigins.includes(origin));
       }
