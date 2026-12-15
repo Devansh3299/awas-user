@@ -9,10 +9,14 @@ import { TokensService } from '../tokens/tokens.service';
 import { AgentMetadataService, isSystemAgentId } from '../agents/agent-metadata.service';
 import { WorkflowMetadataService } from '../workflows/workflow-metadata.service';
 import { Request } from 'express';
+import * as http from 'node:http';
+import * as https from 'node:https';
+import { Readable } from 'node:stream';
 import { getMastraBaseUrl } from '../config/mastra.config';
 import {
   renderInteractiveDocumentHtml,
   stripHtmlEnhancements,
+  upgradeInteractiveHtmlDocument,
 } from './generated-document-template';
 
 const WORKFLOW_EXECUTION_SCOPES = [
@@ -1011,16 +1015,106 @@ export class AiProxyService {
     const forwardBody = this.buildExecutionBody(req.body ?? {}, req, userId, userLlm, requestedMode);
 
     try {
-      return await fetch(url, {
-        method: 'POST',
+      return await this.openUnlimitedStreamFetch(
+        url,
         headers,
-        body: JSON.stringify(forwardBody),
+        JSON.stringify(forwardBody),
         signal,
-      });
+      );
     } catch (err: any) {
       if (signal?.aborted || err?.name === 'AbortError') throw err;
       throw new BadRequestException(`Failed to reach Platform Engine workflow stream: ${err.message}`);
     }
+  }
+
+  /**
+   * Opens a long-lived HTTP/HTTPS streaming POST request using Node's native http/https
+   * module with timeout=0 so undici's 5-minute headersTimeout/bodyTimeout never aborts
+   * multi-stage workflow or agent streams.
+   */
+  private openUnlimitedStreamFetch(
+    urlStr: string,
+    headers: Record<string, string>,
+    bodyStr: string,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    return new Promise((resolve, reject) => {
+      const parsed = new URL(urlStr);
+      const isHttps = parsed.protocol === 'https:';
+      const transport = isHttps ? https : http;
+      const bodyBuf = Buffer.from(bodyStr, 'utf8');
+      const reqHeaders: Record<string, string> = {
+        ...headers,
+        'Content-Length': String(bodyBuf.byteLength),
+      };
+
+      const upstreamReq = transport.request(
+        {
+          protocol: parsed.protocol,
+          hostname: parsed.hostname,
+          port: parsed.port || (isHttps ? 443 : 80),
+          path: `${parsed.pathname}${parsed.search}`,
+          method: 'POST',
+          headers: reqHeaders,
+          timeout: 0,
+        },
+        (upstreamRes) => {
+          upstreamRes.setTimeout(0);
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(upstreamRes.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) respHeaders.append(k, item);
+            } else if (typeof v === 'string') {
+              respHeaders.set(k, v);
+            }
+          }
+          const webBody = Readable.toWeb(upstreamRes) as unknown as ReadableStream<Uint8Array>;
+          resolve(
+            new Response(webBody, {
+              status: upstreamRes.statusCode || 200,
+              statusText: upstreamRes.statusMessage || '',
+              headers: respHeaders,
+            }),
+          );
+        },
+      );
+
+      upstreamReq.setTimeout(0);
+
+      const onAbort = () => {
+        upstreamReq.destroy(new Error('AbortError'));
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          const abortErr = new Error('Aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      upstreamReq.on('error', (err) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        reject(err);
+      });
+      upstreamReq.on('close', () => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+      });
+
+      upstreamReq.write(bodyBuf);
+      upstreamReq.end();
+    });
+  }
+
+  private async streamWorkflowRequestInner(
+    url: string,
+    headers: Record<string, string>,
+    forwardBody: any,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    return this.openUnlimitedStreamFetch(url, headers, JSON.stringify(forwardBody), signal);
   }
 
   async runWorkflow(
@@ -1341,12 +1435,12 @@ export class AiProxyService {
     const forwardBody = this.buildExecutionBody(req.body, req, userId, userLlm, requestedMode);
 
     try {
-      return await fetch(url, {
-        method: 'POST',
+      return await this.openUnlimitedStreamFetch(
+        url,
         headers,
-        body: JSON.stringify(forwardBody),
+        JSON.stringify(forwardBody),
         signal,
-      });
+      );
     } catch (err: any) {
       if (signal?.aborted || err?.name === 'AbortError') throw err;
       throw new BadRequestException(`Failed to reach Platform Engine: ${err.message}`);
@@ -1744,7 +1838,9 @@ export class AiProxyService {
       });
       const doc = res?.cursor?.firstBatch?.[0];
       if (doc && typeof doc.html === 'string') {
-        const html = embed ? stripHtmlEnhancements(doc.html) : doc.html;
+        const html = embed
+          ? stripHtmlEnhancements(doc.html)
+          : upgradeInteractiveHtmlDocument(doc.html, fileName);
         return {
           contentType: doc.contentType || 'text/html; charset=utf-8',
           buffer: Buffer.from(html, 'utf8'),

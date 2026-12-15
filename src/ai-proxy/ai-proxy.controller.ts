@@ -13,6 +13,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { AiProxyService } from './ai-proxy.service';
+import { upgradeInteractiveHtmlDocument } from './generated-document-template';
 import { OptionalJwtAuthGuard } from '../auth/optional-jwt-auth.guard';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import type { Request, Response } from 'express';
@@ -931,17 +932,31 @@ export class AiProxyController {
     res.flushHeaders();
 
     nodeStream = Readable.fromWeb(engineResponse.body as any);
+    const keepaliveTimer = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        try {
+          res.write('\n');
+        } catch {
+          clearInterval(keepaliveTimer);
+        }
+      } else {
+        clearInterval(keepaliveTimer);
+      }
+    }, 20_000);
     nodeStream.on('data', (chunk) => {
       if (!res.writableEnded && !res.destroyed) {
         res.write(chunk);
       }
     });
     nodeStream.on('end', () => {
+      clearInterval(keepaliveTimer);
       if (!res.writableEnded) res.end();
     });
     nodeStream.on('error', () => {
+      clearInterval(keepaliveTimer);
       if (!res.writableEnded) res.end();
     });
+    res.once('close', () => clearInterval(keepaliveTimer));
   }
 
   // ── Stored / Dynamic Workflows CRUD ────────────────────────────────────────
@@ -1580,16 +1595,19 @@ export class AiProxyController {
       res.status(asset.status).json({ error: 'Document not found' });
       return;
     }
+    let outBuffer = asset.buffer;
     if (!isEmbed && asset.contentType.includes('text/html')) {
+      const upgradedHtml = upgradeInteractiveHtmlDocument(asset.buffer.toString('utf8'), fileName);
+      outBuffer = Buffer.from(upgradedHtml, 'utf8');
       void this.aiProxyService.saveGeneratedDocumentToDb(
         fileName,
-        asset.buffer.toString('utf8'),
+        upgradedHtml,
         asset.contentType,
       );
     }
     res.setHeader('Content-Type', asset.contentType);
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    res.status(200).send(asset.buffer);
+    res.status(200).send(outBuffer);
   }
 
   @Put('generated-documents/:fileName')
