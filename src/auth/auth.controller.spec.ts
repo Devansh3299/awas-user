@@ -87,7 +87,7 @@ describe('AuthController', () => {
   });
 
   describe('signup', () => {
-    it('forwards name along with email, password, and role', async () => {
+    it('always enforces standard user role and forwards name along with email and password', async () => {
       authService.signup.mockResolvedValue({
         id: 'u1',
         email: 'alex@example.com',
@@ -104,7 +104,7 @@ describe('AuthController', () => {
       expect(authService.signup).toHaveBeenCalledWith(
         'alex@example.com',
         'password123',
-        undefined,
+        'user',
         'Alex Morgan',
       );
       expect(res.name).toBe('Alex Morgan');

@@ -81,6 +81,44 @@ export class MarketplaceController {
   }
 
   /**
+   * Authenticated: Purchase a paid Marketplace item via workspace credits or saved payment method.
+   */
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/purchase')
+  purchase(
+    @Param('id') id: string,
+    @Body() body: { paymentMethod?: 'credits' | 'card' },
+    @Req() req: any,
+  ) {
+    return this.marketplaceService.purchaseItem(
+      id,
+      req.user,
+      body?.paymentMethod || 'credits',
+    );
+  }
+
+  /**
+   * Authenticated: Submit or update a star rating & review (1-5) for a Marketplace item.
+   */
+  @UseGuards(JwtAuthGuard)
+  @Post(':id/review')
+  submitReview(
+    @Param('id') id: string,
+    @Body() body: { rating: number; comment?: string },
+    @Req() req: any,
+  ) {
+    return this.marketplaceService.submitReview(id, req.user, body);
+  }
+
+  /**
+   * Public: List reviews for a Marketplace item.
+   */
+  @Get(':id/reviews')
+  listReviews(@Param('id') id: string) {
+    return this.marketplaceService.listReviews(id);
+  }
+
+  /**
    * Authenticated: Install a published agent into the user's Agent Repository (`installedBy`).
    */
   @UseGuards(JwtAuthGuard)

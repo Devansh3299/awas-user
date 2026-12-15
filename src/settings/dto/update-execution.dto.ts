@@ -1,4 +1,12 @@
-import { IsIn, IsNumber, IsOptional, IsString, Max, Min } from 'class-validator';
+import {
+  IsArray,
+  IsIn,
+  IsNumber,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+} from 'class-validator';
 
 export class UpdateExecutionDto {
   @IsString()
@@ -9,6 +17,15 @@ export class UpdateExecutionDto {
   @IsString()
   @IsOptional()
   defaultModelId?: string;
+
+  @IsString()
+  @IsOptional()
+  selectedProvider?: string;
+
+  @IsArray()
+  @IsString({ each: true })
+  @IsOptional()
+  customModels?: string[];
 
   @IsNumber()
   @IsOptional()

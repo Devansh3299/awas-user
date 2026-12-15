@@ -1,9 +1,11 @@
 import { Injectable, NotFoundException, ForbiddenException } from '@nestjs/common';
+import { isValidObjectId } from '../common/object-id.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { WorkflowMetadataService } from './workflow-metadata.service';
 import { CreateWorkflowDto } from './dto/create-workflow.dto';
 import { UpdateWorkflowDto } from './dto/update-workflow.dto';
 import { CreateWorkflowRunDto } from './dto/create-workflow-run.dto';
+import { touchUserLastActive } from '../admin/admin-activity.util';
 
 const LEGACY_TEMPLATE_WORKFLOW_NAMES = new Set([
   'text to image generation pipeline',
@@ -41,7 +43,7 @@ export class WorkflowsService {
     if (dto.name && dto.name.trim()) {
       await this.prisma.workflowRun
         .updateMany({
-          where: { workflowId: dto.workflowId },
+          where: { workflowId: dto.workflowId, userId },
           data: { workflowName: dto.name.trim() },
         })
         .catch(() => {});
@@ -62,7 +64,9 @@ export class WorkflowsService {
       // Legacy fallback: check if this workflow exists in the public marketplace collection
       const mpItem = await (this.prisma as any).marketplaceItem.findFirst({
         where: {
-          OR: [{ itemId: workflowId }, { id: workflowId }],
+          ...(isValidObjectId(workflowId)
+            ? { OR: [{ itemId: workflowId }, { id: workflowId }] }
+            : { itemId: workflowId }),
           type: 'workflow',
           isPublished: true,
         },
@@ -114,7 +118,7 @@ export class WorkflowsService {
     if (dto.name && dto.name.trim()) {
       await this.prisma.workflowRun
         .updateMany({
-          where: { workflowId: workflow.workflowId },
+          where: { workflowId: workflow.workflowId, userId },
           data: { workflowName: dto.name.trim() },
         })
         .catch(() => {});
@@ -127,7 +131,7 @@ export class WorkflowsService {
     const workflow = await this.workflowMetadata.assertOwnership(workflowId, userId, true);
     if (!workflow) throw new NotFoundException(`Workflow ${workflowId} not found`);
 
-    await this.prisma.workflowRun.deleteMany({ where: { workflowId: workflow.workflowId } });
+    await this.prisma.workflowRun.deleteMany({ where: { workflowId: workflow.workflowId, userId } });
     await this.workflowMetadata.deleteWorkflowMetadata(workflow.workflowId, userId);
     return { success: true, workflowId: workflow.workflowId };
   }
@@ -215,6 +219,10 @@ export class WorkflowsService {
       }),
     ]);
 
+    if (existing && String(existing.userId) !== String(userId)) {
+      throw new ForbiddenException(`You do not have permission to modify run "${runId}".`);
+    }
+
     const resolvedWorkflowName =
       wf?.name?.trim() ||
       dto.workflowName?.trim() ||
@@ -255,7 +263,7 @@ export class WorkflowsService {
     const parsedDate = rawTs ? new Date(rawTs) : new Date();
     const startedAt = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
 
-    const ownerUserId = userId || existing?.userId || wf?.userId;
+    const ownerUserId = userId;
 
     const data: any = {
       workflowId: targetWorkflowId,
@@ -280,6 +288,7 @@ export class WorkflowsService {
       update: data,
       create: { runId, ...data },
     });
+    void touchUserLastActive(this.prisma, userId);
     return this.serializeRun(run, resolvedWorkflowName);
   }
 
@@ -333,7 +342,7 @@ export class WorkflowsService {
 
   async findRun(runId: string, userId: string) {
     const run = await this.prisma.workflowRun.findUnique({ where: { runId } });
-    if (!run || (run.userId && run.userId !== userId)) {
+    if (!run || !run.userId || String(run.userId) !== String(userId)) {
       throw new NotFoundException(`Run ${runId} not found`);
     }
     return this.serializeRun(run);
@@ -341,7 +350,7 @@ export class WorkflowsService {
 
   async removeRun(runId: string, userId: string) {
     const run = await this.prisma.workflowRun.findUnique({ where: { runId } });
-    if (!run || (run.userId && run.userId !== userId)) {
+    if (!run || !run.userId || String(run.userId) !== String(userId)) {
       throw new NotFoundException(`Run ${runId} not found`);
     }
     await this.prisma.workflowRun.delete({ where: { runId } });

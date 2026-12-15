@@ -4,6 +4,9 @@ import {
   BadRequestException,
   UnauthorizedException,
 } from '@nestjs/common';
+import { isValidObjectId } from '../common/object-id.util';
+import { invalidatePatCacheByHash } from '../auth/pat-auth.util';
+import { invalidateUserLlmCache } from '../common/user-llm-cache.util';
 import { PrismaService } from '../prisma/prisma.service';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UpdateOrganizationDto } from './dto/update-organization.dto';
@@ -14,6 +17,7 @@ import { ChangePasswordDto } from './dto/change-password.dto';
 import { CreateApiTokenDto } from './dto/create-api-token.dto';
 import { Toggle2FaDto } from './dto/toggle-2fa.dto';
 import { UpdateExecutionDto } from './dto/update-execution.dto';
+import { assertSafeExternalUrlWithDns } from '../common/ssrf.util';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 
@@ -28,8 +32,26 @@ export class SettingsService {
   async getSettings(userId: string) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      include: {
-        organization: true,
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        jobTitle: true,
+        bio: true,
+        avatarUrl: true,
+        role: true,
+        twoFactorEnabled: true,
+        createdAt: true,
+        organization: {
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            website: true,
+            industry: true,
+            logoUrl: true,
+          },
+        },
         settings: true,
         apiTokens: {
           select: {
@@ -52,43 +74,50 @@ export class SettingsService {
 
     let settings = user.settings;
     if (!settings) {
-      settings = await this.prisma.userSettings.create({
-        data: {
-          userId,
-          defaultExecutionMode: 'cloud',
-          defaultModelId: 'google/gemini-2.5-flash',
-          temperature: 0.7,
-          maxTokens: 2048,
-          automationFailures: true,
-          weeklyDigest: true,
-          agentErrorAlerts: true,
-          billingReminders: false,
-          newFeatures: false,
-          teamActivity: true,
-          emailDigestFrequency: 'weekly',
-          webhookUrl: '',
-          theme: 'Light',
-          sidebarDefault: 'Expanded',
-          canvasGridStyle: 'dots',
-          interfaceDensity: 'comfortable',
-          soundEffects: true,
-          timezone: 'UTC+05:30 – Mumbai, New Delhi',
-          language: 'English (US)',
-          dateFormat: 'MM/DD/YYYY',
-          currency: 'USD ($)',
-          telemetryEnabled: true,
-          crashReportsEnabled: true,
-        },
-      });
+      try {
+        settings = await this.prisma.userSettings.create({
+          data: {
+            userId,
+            defaultExecutionMode: 'cloud',
+            defaultModelId: 'google/gemini-2.5-flash',
+            temperature: 0.7,
+            maxTokens: 2048,
+            automationFailures: true,
+            weeklyDigest: true,
+            agentErrorAlerts: true,
+            billingReminders: false,
+            newFeatures: false,
+            teamActivity: true,
+            emailDigestFrequency: 'weekly',
+            webhookUrl: '',
+            theme: 'Light',
+            sidebarDefault: 'Expanded',
+            canvasGridStyle: 'dots',
+            interfaceDensity: 'comfortable',
+            soundEffects: true,
+            timezone: 'UTC+05:30 – Mumbai, New Delhi',
+            language: 'English (US)',
+            dateFormat: 'MM/DD/YYYY',
+            currency: 'USD ($)',
+            telemetryEnabled: true,
+            crashReportsEnabled: true,
+          },
+        });
+      } catch (err: any) {
+        if (err?.code === 'P2002') {
+          settings = await this.prisma.userSettings.findUnique({ where: { userId } });
+        }
+        if (!settings) throw err;
+      }
     }
 
     return {
       profile: {
         id: user.id,
         email: user.email,
-        name: user.name || 'Alex Johnson',
-        jobTitle: user.jobTitle || 'Product Engineer',
-        bio: user.bio || 'Building agentic workflows at the edge.',
+        name: user.name || '',
+        jobTitle: user.jobTitle || '',
+        bio: user.bio || '',
         avatarUrl: user.avatarUrl || '',
         role: user.role,
         createdAt: user.createdAt,
@@ -104,15 +133,17 @@ export class SettingsService {
           }
         : {
             id: '',
-            name: 'Acme Corp',
-            slug: 'acme-corp',
-            website: 'https://acme.io',
+            name: '',
+            slug: '',
+            website: '',
             industry: 'Software & Technology',
             logoUrl: '',
           },
       execution: {
         defaultExecutionMode: settings.defaultExecutionMode || 'cloud',
         defaultModelId: settings.defaultModelId || 'google/gemini-2.5-flash',
+        selectedProvider: settings.selectedProvider || null,
+        customModels: settings.customModels || [],
         temperature: settings.temperature ?? 0.7,
         maxTokens: settings.maxTokens ?? 2048,
       },
@@ -185,7 +216,7 @@ export class SettingsService {
   async updateOrganization(userId: string, dto: UpdateOrganizationDto) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
-      include: { organization: true },
+      select: { id: true, organizationId: true },
     });
     if (!user) throw new NotFoundException('User not found');
 
@@ -213,6 +244,7 @@ export class SettingsService {
       let finalSlug = slug;
       const existing = await this.prisma.organization.findUnique({
         where: { slug: finalSlug },
+        select: { id: true },
       });
       if (existing) {
         finalSlug = `${slug}-${Date.now().toString(36).slice(-4)}`;
@@ -226,11 +258,6 @@ export class SettingsService {
           industry: dto.industry,
           users: { connect: { id: userId } },
         },
-      });
-
-      await this.prisma.user.update({
-        where: { id: userId },
-        data: { organizationId: organization.id },
       });
     }
 
@@ -253,6 +280,9 @@ export class SettingsService {
       data.defaultExecutionMode = dto.defaultExecutionMode;
     if (dto.defaultModelId !== undefined)
       data.defaultModelId = dto.defaultModelId;
+    if (dto.selectedProvider !== undefined)
+      data.selectedProvider = dto.selectedProvider;
+    if (dto.customModels !== undefined) data.customModels = dto.customModels;
     if (dto.temperature !== undefined) data.temperature = dto.temperature;
     if (dto.maxTokens !== undefined) data.maxTokens = dto.maxTokens;
 
@@ -264,10 +294,13 @@ export class SettingsService {
         ...data,
       },
     });
+    invalidateUserLlmCache(userId);
 
     return {
       defaultExecutionMode: settings.defaultExecutionMode,
       defaultModelId: settings.defaultModelId,
+      selectedProvider: settings.selectedProvider || null,
+      customModels: settings.customModels || [],
       temperature: settings.temperature,
       maxTokens: settings.maxTokens,
     };
@@ -290,7 +323,16 @@ export class SettingsService {
     if (dto.teamActivity !== undefined) data.teamActivity = dto.teamActivity;
     if (dto.emailDigestFrequency !== undefined)
       data.emailDigestFrequency = dto.emailDigestFrequency;
-    if (dto.webhookUrl !== undefined) data.webhookUrl = dto.webhookUrl;
+    if (dto.webhookUrl !== undefined) {
+      const trimmedWebhook = String(dto.webhookUrl || '').trim();
+      if (trimmedWebhook) {
+        await assertSafeExternalUrlWithDns(trimmedWebhook, {
+          allowLocalhost: false,
+          label: 'Notification webhook URL',
+        });
+      }
+      data.webhookUrl = trimmedWebhook;
+    }
 
     const settings = await this.prisma.userSettings.upsert({
       where: { userId },
@@ -411,7 +453,7 @@ export class SettingsService {
     const newHash = await bcrypt.hash(dto.newPassword, 10);
     await this.prisma.user.update({
       where: { id: userId },
-      data: { passwordHash: newHash },
+      data: { passwordHash: newHash, refreshToken: null },
     });
 
     return { ok: true, message: 'Password changed successfully' };
@@ -496,6 +538,9 @@ export class SettingsService {
    * Revoke (delete) a personal access token by ID.
    */
   async revokeApiToken(userId: string, tokenId: string) {
+    if (!isValidObjectId(tokenId)) {
+      throw new NotFoundException('API token not found');
+    }
     const token = await this.prisma.apiToken.findUnique({
       where: { id: tokenId },
     });
@@ -509,6 +554,7 @@ export class SettingsService {
     await this.prisma.apiToken.delete({
       where: { id: tokenId },
     });
+    invalidatePatCacheByHash(token.tokenHash);
 
     return { ok: true, id: tokenId };
   }
@@ -517,22 +563,47 @@ export class SettingsService {
    * Export all workspace data (settings, workflows, custom agents) as a portable bundle.
    */
   async exportWorkspaceData(userId: string) {
-    const [settings, workflows, user] = await Promise.all([
+    const [settings, workflows, agents, automations, user] = await Promise.all([
       this.getSettings(userId),
       this.prisma.workflow.findMany({ where: { userId } }),
+      this.prisma.agent.findMany({ where: { ownerId: userId } }),
+      this.prisma.automation.findMany({ where: { userId } }),
       this.prisma.user.findUnique({
         where: { id: userId },
         select: { id: true, email: true, role: true, tokenBalance: true },
       }),
     ]);
 
+    // Strip sensitive secrets, internal engine identifiers, and third-party installer emails from portable exports
+    const sanitizedAgents = agents.map(
+      ({ installedBy, mastraAgentId, source: _source, ...rest }: any) => ({
+        ...rest,
+        agentId: mastraAgentId,
+        installedCount: Array.isArray(installedBy) ? installedBy.length : 0,
+      }),
+    );
+    const sanitizedWorkflows = workflows.map(
+      ({ installedBy, mastraWorkflowId: _mwId, source: _source, ...rest }: any) => ({
+        ...rest,
+        installedCount: Array.isArray(installedBy) ? installedBy.length : 0,
+      }),
+    );
+    const sanitizedAutomations = automations.map(({ webhookSecret, ...rest }: any) => ({
+      ...rest,
+      hasWebhookSecret: Boolean(webhookSecret),
+    }));
+
     return {
       version: '1.0.0',
       exportedAt: new Date().toISOString(),
       user,
       settings,
-      workflowsCount: workflows.length,
-      workflows,
+      workflowsCount: sanitizedWorkflows.length,
+      workflows: sanitizedWorkflows,
+      agentsCount: sanitizedAgents.length,
+      agents: sanitizedAgents,
+      automationsCount: sanitizedAutomations.length,
+      automations: sanitizedAutomations,
     };
   }
 
@@ -541,6 +612,7 @@ export class SettingsService {
    */
   async resetSettings(userId: string) {
     await this.prisma.userSettings.deleteMany({ where: { userId } });
+    invalidateUserLlmCache(userId);
     return this.getSettings(userId);
   }
 }

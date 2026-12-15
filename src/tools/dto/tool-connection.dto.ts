@@ -18,6 +18,18 @@ export class SaveToolConnectionDto {
   apiKey?: string;
 
   @IsOptional()
+  @IsString()
+  hostUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  customEndpoint?: string;
+
+  @IsOptional()
+  @IsString()
+  databaseUrl?: string;
+
+  @IsOptional()
   @IsObject()
   config?: Record<string, any>;
 
@@ -34,6 +46,26 @@ export class TestToolConnectionDto {
   @IsOptional()
   @IsString()
   apiKey?: string;
+
+  @IsOptional()
+  @IsString()
+  hostUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  customEndpoint?: string;
+
+  @IsOptional()
+  @IsString()
+  databaseUrl?: string;
+
+  @IsOptional()
+  @IsString()
+  repoOwner?: string;
+
+  @IsOptional()
+  @IsString()
+  repoName?: string;
 
   @IsOptional()
   @IsObject()

@@ -1,10 +1,21 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateLlmConnectionDto } from './dto/create-llm-connection.dto';
-import { spawnSync } from 'child_process';
+import {
+  encryptSecret,
+  decryptSecret,
+  maskSecretValue,
+} from '../common/crypto.util';
+import { assertSafeExternalUrlWithDns } from '../common/ssrf.util';
+import { invalidateUserLlmCache } from '../common/user-llm-cache.util';
+import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
 import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs';
+
+const execFileAsync = promisify(execFile);
 
 export const DEFAULT_LM_STUDIO_URL = process.env.LM_STUDIO_BASE_URL || 'http://127.0.0.1:1234/v1';
 
@@ -34,15 +45,14 @@ export const PROVIDER_CATALOG: ProviderCatalogItem[] = [
     supportsBaseUrl: true,
     defaultBaseUrl: 'http://127.0.0.1:1234/v1',
     docsUrl: 'https://lmstudio.ai',
-    defaultModelId: 'google/gemma-3-4b',
+    defaultModelId: 'google/gemma-4-12b-qat',
     models: [
-      { modelId: 'google/gemma-3-4b', label: 'Gemma 3 4B', contextWindow: 8192, recommended: true },
       { modelId: 'google/gemma-4-12b-qat', label: 'Gemma 4 12B QAT', contextWindow: 8192, recommended: true },
+      { modelId: 'google/gemma-3-4b', label: 'Gemma 3 4B', contextWindow: 8192 },
       { modelId: 'nvidia/nemotron-3-nano-4b', label: 'Nemotron 3 Nano 4B', contextWindow: 4096 },
       { modelId: 'qwen2.5-coder-7b-instruct', label: 'Qwen 2.5 Coder 7B Instruct', contextWindow: 32768 },
       { modelId: 'zai-org/glm-4.6v-flash', label: 'GLM 4.6V Flash', contextWindow: 16384 },
       { modelId: 'google/gemma-4-e4b', label: 'Gemma 4 E4B', contextWindow: 8192 },
-      { modelId: 'text-embedding-nomic-embed-text-v1.5', label: 'Nomic Embed Text v1.5', contextWindow: 8192 },
     ],
   },
   {
@@ -67,11 +77,12 @@ export const PROVIDER_CATALOG: ProviderCatalogItem[] = [
     requiresApiKey: true,
     supportsBaseUrl: false,
     docsUrl: 'https://aistudio.google.com/app/apikey',
-    defaultModelId: 'google/gemini-2.0-flash',
+    defaultModelId: 'google/gemini-2.5-flash',
     models: [
-      { modelId: 'google/gemini-2.0-flash', label: 'Gemini 2.0 Flash', contextWindow: 1000000, recommended: true },
-      { modelId: 'google/gemini-1.5-pro', label: 'Gemini 1.5 Pro', contextWindow: 2000000 },
-      { modelId: 'google/gemini-1.5-flash', label: 'Gemini 1.5 Flash', contextWindow: 1000000 },
+      { modelId: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash', contextWindow: 1048576, recommended: true },
+      { modelId: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', contextWindow: 1048576 },
+      { modelId: 'google/gemini-2.0-flash', label: 'Gemini 2.0 Flash', contextWindow: 1048576 },
+      { modelId: 'google/gemini-2.0-flash-lite', label: 'Gemini 2.0 Flash Lite', contextWindow: 1048576 },
     ],
   },
   {
@@ -103,6 +114,23 @@ export const PROVIDER_CATALOG: ProviderCatalogItem[] = [
       { modelId: 'gpt-4o-mini', label: 'GPT-4o Mini', contextWindow: 128000 },
     ],
   },
+  {
+    providerId: 'mistral',
+    displayName: 'Mistral AI',
+    description: 'High-efficiency frontier & coding models via Mistral AI API.',
+    requiresApiKey: true,
+    supportsBaseUrl: true,
+    defaultBaseUrl: 'https://api.mistral.ai/v1',
+    docsUrl: 'https://console.mistral.ai/api-keys',
+    defaultModelId: 'mistral-large-latest',
+    models: [
+      { modelId: 'mistral-large-latest', label: 'Mistral Large', contextWindow: 128000, recommended: true },
+      { modelId: 'mistral-medium-latest', label: 'Mistral Medium', contextWindow: 128000 },
+      { modelId: 'mistral-small-latest', label: 'Mistral Small', contextWindow: 128000 },
+      { modelId: 'codestral-latest', label: 'Codestral', contextWindow: 256000 },
+      { modelId: 'ministral-8b-latest', label: 'Ministral 8B', contextWindow: 128000 },
+    ],
+  },
 ];
 
 @Injectable()
@@ -125,13 +153,17 @@ export class LlmConnectionService {
     // Auto-discover local LM Studio if not already configured or if models are empty
     let lmStudioLiveModels: any[] = [];
     let isLmStudioRunning = false;
+    let lmStudioLatencyMs = 0;
+    const lmsStart = Date.now();
     try {
       const lmsResult = await this.fetchLiveModels('lm-studio', DEFAULT_LM_STUDIO_URL);
+      lmStudioLatencyMs = Date.now() - lmsStart;
       if (lmsResult && Array.isArray((lmsResult as any).models)) {
         lmStudioLiveModels = (lmsResult as any).models;
       }
       isLmStudioRunning = Boolean((lmsResult as any)?.isServerRunning);
     } catch {
+      lmStudioLatencyMs = Date.now() - lmsStart;
       // LM Studio not currently running, proceed with catalog
     }
 
@@ -200,7 +232,7 @@ export class LlmConnectionService {
               apiKeyMasked: null,
               lastTested: new Date(),
               testStatus: 'ok',
-              latencyMs: 15,
+              latencyMs: lmStudioLatencyMs,
               availableModelsCount: lmStudioLiveModels.length,
             }
             : null,
@@ -237,19 +269,27 @@ export class LlmConnectionService {
   async saveConnection(userId: string, dto: CreateLlmConnectionDto) {
     const { providerId, name, apiKey, baseUrl, modelId, availableModels, isEnabled, isDefault } = dto;
 
-    if (isDefault) {
-      await this.prisma.llmConnection.updateMany({
-        where: { userId, isDefault: true },
-        data: { isDefault: false },
-      });
-      await this.prisma.modelConfig.updateMany({
-        where: { userId, isDefault: true },
-        data: { isDefault: false },
+    const encodedKey = apiKey ? encryptSecret(apiKey) : undefined;
+    const defaultUrl = providerId === 'lm-studio' ? (baseUrl || DEFAULT_LM_STUDIO_URL) : baseUrl;
+    if (defaultUrl) {
+      await assertSafeExternalUrlWithDns(defaultUrl, {
+        allowLocalhost: providerId === 'lm-studio' || providerId === 'ollama',
+        label: 'Provider base URL',
       });
     }
 
-    const encodedKey = apiKey ? Buffer.from(apiKey).toString('base64') : undefined;
-    const defaultUrl = providerId === 'lm-studio' ? (baseUrl || DEFAULT_LM_STUDIO_URL) : baseUrl;
+    if (isDefault) {
+      await Promise.all([
+        this.prisma.llmConnection.updateMany({
+          where: { userId, isDefault: true },
+          data: { isDefault: false },
+        }),
+        this.prisma.modelConfig.updateMany({
+          where: { userId, isDefault: true },
+          data: { isDefault: false },
+        }),
+      ]);
+    }
 
     // Persist to `llmConnection` collection in MongoDB
     const connection = await this.prisma.llmConnection.upsert({
@@ -301,6 +341,7 @@ export class LlmConnectionService {
       this.logger.warn(`ModelConfig mirror sync warning: ${e.message}`);
     }
 
+    invalidateUserLlmCache(userId);
     return {
       ...connection,
       apiKey: connection.apiKey ? this.maskKey(connection.apiKey) : null,
@@ -331,85 +372,142 @@ export class LlmConnectionService {
       // ignore
     }
 
+    invalidateUserLlmCache(userId);
     return { deleted: true, providerId };
+  }
+
+  private readonly lmStudioModelsCache = new Map<
+    string,
+    { expiresAt: number; data: any }
+  >();
+  private readonly lmStudioModelsInFlight = new Map<string, Promise<any>>();
+  private readonly LM_STUDIO_CACHE_TTL_MS = 20_000;
+
+  private async runLmsCli(bin: string, args: string[], timeoutMs: number): Promise<string> {
+    try {
+      const { stdout, stderr } = await execFileAsync(bin, args, {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
+      });
+      return `${stdout || ''}${stderr || ''}`;
+    } catch (err: any) {
+      return `${err?.stdout || ''}${err?.stderr || ''}`;
+    }
   }
 
   /**
    * Fetches LM Studio models, querying both LM Studio CLI (`lms ls --json` and `lms link status`)
-   * and the HTTP API (`GET /v1/models`). Accurately detects local vs remote LM Link devices.
+   * and the HTTP API (`GET /v1/models`) asynchronously in parallel with 20s TTL caching.
    */
   async fetchLmStudioModels(targetUrl: string) {
+    const cacheKey = targetUrl.replace(/\/+$/, '');
+    const now = Date.now();
+    const cached = this.lmStudioModelsCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.data;
+    }
+
+    const inFlight = this.lmStudioModelsInFlight.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const probePromise = this.probeLmStudioModels(targetUrl)
+      .then((result) => {
+        if (this.lmStudioModelsCache.size >= 16) {
+          const oldest = this.lmStudioModelsCache.keys().next().value;
+          if (oldest) this.lmStudioModelsCache.delete(oldest);
+        }
+        this.lmStudioModelsCache.set(cacheKey, {
+          expiresAt: Date.now() + this.LM_STUDIO_CACHE_TTL_MS,
+          data: result,
+        });
+        return result;
+      })
+      .finally(() => {
+        this.lmStudioModelsInFlight.delete(cacheKey);
+      });
+
+    this.lmStudioModelsInFlight.set(cacheKey, probePromise);
+    return probePromise;
+  }
+
+  private async probeLmStudioModels(targetUrl: string) {
     const deviceMap: Record<string, string> = {};
     let loadedModelKey: string | null = null;
     let cliModels: any[] = [];
     const linkedDevices: string[] = [];
 
-    // 1. Try querying lms CLI for device topology and models
+    const lmsBinName = process.platform === 'win32' ? 'lms.exe' : 'lms';
+    const lmsBin = path.join(os.homedir(), '.lmstudio', 'bin', lmsBinName);
+    let isLocalHostTarget = false;
     try {
-      const lmsBinName = process.platform === 'win32' ? 'lms.exe' : 'lms';
-      const lmsBin = path.join(os.homedir(), '.lmstudio', 'bin', lmsBinName);
-      if (fs.existsSync(lmsBin)) {
-        // Link status
-        const linkRes = spawnSync(lmsBin, ['link', 'status'], {
-          encoding: 'utf8',
-          timeout: 4000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        const linkText = (linkRes.stdout || '') + (linkRes.stderr || '');
-        let curName: string | null = null;
-        for (const raw of linkText.split('\n')) {
-          const line = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
-          if (line.startsWith('- ') && !line.includes('google/')) {
-            curName = line.replace('- ', '').trim();
-            if (curName && !linkedDevices.includes(curName)) {
-              linkedDevices.push(curName);
-            }
-          }
-          const mId = line.match(/Identifier:\s*([a-f0-9]+)/i);
-          if (mId && curName) {
-            deviceMap[mId[1].trim()] = curName;
+      const h = new URL(targetUrl).hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      isLocalHostTarget = h === '127.0.0.1' || h === 'localhost' || h === '::1';
+    } catch {
+      isLocalHostTarget = false;
+    }
+    const hasLmsBin = isLocalHostTarget && fs.existsSync(lmsBin);
+
+    const httpUrl = targetUrl.endsWith('/v1') ? `${targetUrl}/models` : `${targetUrl}/v1/models`;
+
+    // Run async CLI probes and HTTP /v1/models check concurrently without blocking the event loop
+    const [linkTextRes, psTextRes, lsTextRes, httpRes] = await Promise.allSettled([
+      hasLmsBin ? this.runLmsCli(lmsBin, ['link', 'status'], 3000) : Promise.resolve(''),
+      hasLmsBin ? this.runLmsCli(lmsBin, ['ps'], 3000) : Promise.resolve(''),
+      hasLmsBin ? this.runLmsCli(lmsBin, ['ls', '--json'], 4500) : Promise.resolve(''),
+      fetch(httpUrl, { redirect: 'error', signal: AbortSignal.timeout(2500) }),
+    ]);
+
+    if (linkTextRes.status === 'fulfilled' && linkTextRes.value) {
+      let curName: string | null = null;
+      for (const raw of linkTextRes.value.split('\n')) {
+        const line = raw.replace(/\x1b\[[0-9;]*m/g, '').trim();
+        if (line.startsWith('- ') && !line.includes('google/')) {
+          curName = line.replace('- ', '').trim();
+          if (curName && !linkedDevices.includes(curName)) {
+            linkedDevices.push(curName);
           }
         }
-
-        // Loaded models
-        const psRes = spawnSync(lmsBin, ['ps'], {
-          encoding: 'utf8',
-          timeout: 4000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        const psText = (psRes.stdout || '') + (psRes.stderr || '');
-        const activeLine = psText.split('\n').find((l) => l.includes('IDLE') || l.includes('LOADED'));
-        if (activeLine) {
-          loadedModelKey = activeLine.trim().split(/\s+/)[0];
-        }
-
-        // Models list
-        const lsRes = spawnSync(lmsBin, ['ls', '--json'], {
-          encoding: 'utf8',
-          timeout: 6000,
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        if (lsRes.stdout && lsRes.stdout.trim().startsWith('[')) {
-          cliModels = JSON.parse(lsRes.stdout);
+        const mId = line.match(/Identifier:\s*([a-f0-9]+)/i);
+        if (mId && curName) {
+          deviceMap[mId[1].trim()] = curName;
         }
       }
-    } catch (e: any) {
-      this.logger.debug(`lms CLI query note: ${e.message}`);
     }
 
-    // 2. Query HTTP API /v1/models as well
+    if (psTextRes.status === 'fulfilled' && psTextRes.value) {
+      const activeLine = psTextRes.value.split('\n').find((l) => l.includes('IDLE') || l.includes('LOADED'));
+      if (activeLine) {
+        loadedModelKey = activeLine.trim().split(/\s+/)[0];
+      }
+    }
+
+    if (lsTextRes.status === 'fulfilled' && lsTextRes.value) {
+      const trimmed = lsTextRes.value.trim();
+      const jsonStart = trimmed.indexOf('[');
+      if (jsonStart >= 0) {
+        try {
+          cliModels = JSON.parse(trimmed.slice(jsonStart));
+        } catch {
+          // ignore malformed CLI json
+        }
+      }
+    }
+
     let httpModels: any[] = [];
     let isServerReachable = false;
-    try {
-      const url = targetUrl.endsWith('/v1') ? `${targetUrl}/models` : `${targetUrl}/v1/models`;
-      const resp = await fetch(url, { signal: AbortSignal.timeout(3000) });
-      if (resp.ok) {
-        const data = await resp.json();
+    if (httpRes.status === 'fulfilled' && httpRes.value.ok) {
+      try {
+        const data = await httpRes.value.json();
         httpModels = data?.data || [];
         isServerReachable = true;
+      } catch (e: any) {
+        this.logger.debug(`LM Studio HTTP /v1/models parse note: ${e.message}`);
       }
-    } catch (e: any) {
-      this.logger.debug(`LM Studio HTTP /v1/models query note: ${e.message}`);
+    } else if (httpRes.status === 'rejected') {
+      this.logger.debug(`LM Studio HTTP /v1/models query note: ${httpRes.reason?.message || httpRes.reason}`);
     }
 
     // 3. Merge models by modelKey
@@ -474,8 +572,10 @@ export class LlmConnectionService {
       }
     }
 
-    // Format display labels
-    const formattedModels = Array.from(mergedMap.values()).map((m) => {
+    // Format display labels (chat-capable models only — exclude embedding-only models)
+    const formattedModels = Array.from(mergedMap.values())
+      .filter((m) => m.type !== 'embedding' && !/embed/i.test(String(m.modelId || m.id || '')))
+      .map((m) => {
       const deviceTag =
         m.devices.includes('Local') && m.devices.length > 1
           ? `Local & ${m.devices.filter((d: string) => d !== 'Local').join(', ')}`
@@ -510,6 +610,12 @@ export class LlmConnectionService {
    */
   async fetchLiveModels(providerId: string, baseUrl?: string, apiKey?: string) {
     const targetUrl = (baseUrl || (providerId === 'lm-studio' ? DEFAULT_LM_STUDIO_URL : '')).replace(/\/+$/, '');
+    if (targetUrl) {
+      await assertSafeExternalUrlWithDns(targetUrl, {
+        allowLocalhost: providerId === 'lm-studio' || providerId === 'ollama',
+        label: 'Provider base URL',
+      });
+    }
 
     if (providerId === 'lm-studio') {
       return this.fetchLmStudioModels(targetUrl);
@@ -517,7 +623,7 @@ export class LlmConnectionService {
 
     if (providerId === 'ollama') {
       const host = targetUrl.replace(/\/v1\/?$/, '');
-      const resp = await fetch(`${host}/api/tags`, { signal: AbortSignal.timeout(5000) });
+      const resp = await fetch(`${host}/api/tags`, { redirect: 'error', signal: AbortSignal.timeout(5000) });
       if (!resp.ok) throw new Error(`Ollama returned status ${resp.status}`);
       const data = await resp.json();
       return {
@@ -532,6 +638,7 @@ export class LlmConnectionService {
       if (!key) throw new Error('No Groq API key configured for user');
       const resp = await fetch('https://api.groq.com/openai/v1/models', {
         headers: { Authorization: `Bearer ${key}` },
+        redirect: 'error',
         signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) throw new Error(`Groq returned status ${resp.status}`);
@@ -549,6 +656,7 @@ export class LlmConnectionService {
       const base = targetUrl || 'https://api.openai.com/v1';
       const resp = await fetch(`${base}/models`, {
         headers: { Authorization: `Bearer ${key}` },
+        redirect: 'error',
         signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) throw new Error(`OpenAI returned status ${resp.status}`);
@@ -560,10 +668,39 @@ export class LlmConnectionService {
       };
     }
 
+    if (providerId === 'mistral') {
+      const key = apiKey;
+      if (!key) throw new Error('No Mistral AI API key configured for user');
+      const base = targetUrl || 'https://api.mistral.ai/v1';
+      const resp = await fetch(`${base}/models`, {
+        headers: { Authorization: `Bearer ${key}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) throw new Error(`Mistral AI returned status ${resp.status}`);
+      const data = await resp.json();
+      const chatModels = (data?.data || [])
+        .filter((m: any) => !/embed|moderation|ocr/i.test(String(m?.id || '')))
+        .map((m: any) => ({
+          id: m.id,
+          modelId: m.id,
+          name: m.name || m.id,
+          label: m.name || m.id,
+          contextWindow: m.max_context_length || 128000,
+          recommended: m.id === 'mistral-large-latest' || m.id === 'codestral-latest',
+        }));
+      return {
+        success: true,
+        count: chatModels.length,
+        models: chatModels.length > 0 ? chatModels : (PROVIDER_CATALOG.find((c) => c.providerId === 'mistral')?.models || []),
+      };
+    }
+
     if (providerId === 'gemini') {
       const key = apiKey;
       if (!key) throw new Error('No Google Gemini API key configured for user');
-      const resp = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${key}`, {
+      const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models', {
+        headers: { 'x-goog-api-key': key },
         signal: AbortSignal.timeout(8000),
       });
       if (!resp.ok) throw new Error(`Google Gemini returned status ${resp.status}`);
@@ -599,16 +736,36 @@ export class LlmConnectionService {
    * Sync available models from LM Studio or other providers into the `llmConnection` MongoDB collection.
    */
   async syncAvailableModels(userId: string, providerId: string, baseUrl?: string, apiKey?: string) {
-    const live = await this.fetchLiveModels(providerId, baseUrl, apiKey);
-    if (!live.success) {
-      throw new Error(`Failed to fetch models for provider ${providerId}`);
-    }
-
     const existing = await this.prisma.llmConnection.findUnique({
       where: { userId_providerId: { userId, providerId } },
     });
 
-    const selectedModel = existing?.modelId || live.models[0]?.id || 'google/gemma-3-4b';
+    let resolvedApiKey = apiKey?.trim() ? apiKey.trim() : undefined;
+    if (!resolvedApiKey) {
+      const savedConfig = await this.prisma.modelConfig.findUnique({
+        where: { userId_providerId: { userId, providerId } },
+      });
+      const rawKey = existing?.apiKey || savedConfig?.apiKey;
+      if (rawKey) {
+        resolvedApiKey = this.decodeApiKey(rawKey);
+      }
+    }
+
+    const resolvedBaseUrl = baseUrl || existing?.baseUrl || undefined;
+    const live = await this.fetchLiveModels(providerId, resolvedBaseUrl, resolvedApiKey);
+    if (!live.success) {
+      throw new Error(`Failed to fetch models for provider ${providerId}`);
+    }
+
+    const selectedModel = existing?.modelId || live.models[0]?.modelId || live.models[0]?.id || 'google/gemma-3-4b';
+    let makeDefault = false;
+    if (!existing && providerId === 'lm-studio') {
+      const existingDefault = await this.prisma.llmConnection.findFirst({
+        where: { userId, isDefault: true },
+        select: { id: true },
+      });
+      makeDefault = !existingDefault;
+    }
 
     const updated = await this.prisma.llmConnection.upsert({
       where: { userId_providerId: { userId, providerId } },
@@ -619,7 +776,7 @@ export class LlmConnectionService {
         modelId: selectedModel,
         availableModels: live.models,
         isEnabled: true,
-        isDefault: providerId === 'lm-studio',
+        isDefault: makeDefault,
         testStatus: 'ok',
         lastTested: new Date(),
       },
@@ -630,6 +787,7 @@ export class LlmConnectionService {
         lastTested: new Date(),
       },
     });
+    invalidateUserLlmCache(userId);
 
     return {
       success: true,
@@ -637,7 +795,11 @@ export class LlmConnectionService {
       modelsCount: live.models.length,
       availableModels: live.models,
       modelId: updated.modelId,
-      connection: updated,
+      connection: {
+        ...updated,
+        apiKey: updated.apiKey ? this.maskKey(updated.apiKey) : null,
+        hasApiKey: Boolean(updated.apiKey),
+      },
     };
   }
 
@@ -652,7 +814,7 @@ export class LlmConnectionService {
     modelId?: string,
   ) {
     const start = Date.now();
-    let resolvedApiKey = apiKey ? this.decodeApiKey(apiKey) : undefined;
+    let resolvedApiKey = apiKey?.trim() ? apiKey.trim() : undefined;
     let resolvedBaseUrl = baseUrl;
     let resolvedModelId = modelId;
 
@@ -687,6 +849,12 @@ export class LlmConnectionService {
     }
 
     const targetUrl = (resolvedBaseUrl || (providerId === 'lm-studio' ? DEFAULT_LM_STUDIO_URL : '')).replace(/\/+$/, '');
+    if (targetUrl) {
+      await assertSafeExternalUrlWithDns(targetUrl, {
+        allowLocalhost: providerId === 'lm-studio' || providerId === 'ollama',
+        label: 'Provider base URL',
+      });
+    }
 
     try {
       if (providerId === 'lm-studio') {
@@ -694,13 +862,15 @@ export class LlmConnectionService {
         const chatUrl = targetUrl.endsWith('/v1') ? `${targetUrl}/chat/completions` : `${targetUrl}/v1/chat/completions`;
 
         // 1. Check models endpoint
-        const modelsResp = await fetch(modelsUrl, { signal: AbortSignal.timeout(8000) });
+        const modelsResp = await fetch(modelsUrl, { redirect: 'error', signal: AbortSignal.timeout(8000) });
         if (!modelsResp.ok) {
           throw new Error(`LM Studio HTTP ${modelsResp.status} at ${modelsUrl}`);
         }
         const modelsData = await modelsResp.json();
-        const modelsList = modelsData?.data || [];
-        const activeModel = modelId || modelsList[0]?.id || 'google/gemma-3-4b';
+        const modelsList = (modelsData?.data || []).filter(
+          (m: any) => !/embed/i.test(String(m?.id || '')),
+        );
+        const activeModel = resolvedModelId || modelsList[0]?.id || 'google/gemma-4-12b-qat';
 
         // 2. Perform test completion ping
         let completionOk = false;
@@ -713,6 +883,7 @@ export class LlmConnectionService {
               messages: [{ role: 'user', content: 'ping' }],
               max_tokens: 5,
             }),
+            redirect: 'error',
             signal: AbortSignal.timeout(12000),
           });
           completionOk = compResp.ok;
@@ -722,7 +893,12 @@ export class LlmConnectionService {
 
         const latencyMs = Date.now() - start;
 
-        // 3. Update MongoDB collection
+        const existingDefault = await this.prisma.llmConnection.findFirst({
+          where: { userId, isDefault: true },
+          select: { id: true },
+        });
+
+        // 3. Update connection record
         await this.prisma.llmConnection.upsert({
           where: { userId_providerId: { userId, providerId } },
           create: {
@@ -732,7 +908,7 @@ export class LlmConnectionService {
             modelId: activeModel,
             availableModels: modelsList,
             isEnabled: true,
-            isDefault: true,
+            isDefault: !existingDefault,
             testStatus: 'ok',
             lastTested: new Date(),
             latencyMs,
@@ -744,6 +920,7 @@ export class LlmConnectionService {
             availableModels: modelsList,
           },
         });
+        invalidateUserLlmCache(userId);
 
         return {
           success: true,
@@ -772,6 +949,7 @@ export class LlmConnectionService {
             availableModels: modelsResult.models,
           },
         });
+        invalidateUserLlmCache(userId);
       }
 
       return {
@@ -781,7 +959,7 @@ export class LlmConnectionService {
         modelId: resolvedModelId,
         availableModels: modelsResult.models,
       };
-    } catch (err) {
+    } catch (err: any) {
       const latencyMs = Date.now() - start;
       try {
         const existingConn = await this.prisma.llmConnection.findUnique({
@@ -796,6 +974,7 @@ export class LlmConnectionService {
               latencyMs,
             },
           });
+          invalidateUserLlmCache(userId);
         }
       } catch {
         // ignore
@@ -804,31 +983,20 @@ export class LlmConnectionService {
       return {
         success: false,
         latencyMs,
-        message: `Connection failed: ${err.message}`,
+        message: `Connection failed: ${sanitizePlatformErrorMessage(err?.message, 502)}`,
       };
     }
   }
 
   private decodeApiKey(key?: string | null): string | undefined {
     if (!key) return undefined;
-    if (key.startsWith('gsk_') || key.startsWith('sk-') || key.startsWith('AIza')) {
-      return key;
-    }
-    try {
-      const decoded = Buffer.from(key, 'base64').toString('utf-8');
-      if (/^[\x20-\x7E]+$/.test(decoded) && decoded.length > 0) {
-        return decoded;
-      }
-    } catch {
-      // ignore
-    }
-    return key;
+    const decrypted = decryptSecret(key);
+    return decrypted || undefined;
   }
 
   private maskKey(key: string): string {
     if (!key) return '';
     const plain = this.decodeApiKey(key) || key;
-    if (plain.length <= 8) return '••••••••';
-    return plain.slice(0, 4) + '••••••••' + plain.slice(-4);
+    return maskSecretValue(plain);
   }
 }

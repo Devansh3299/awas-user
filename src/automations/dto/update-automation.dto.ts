@@ -33,14 +33,6 @@ export class UpdateAutomationDto {
 
   @IsString()
   @IsOptional()
-  webhookUrl?: string;
-
-  @IsString()
-  @IsOptional()
-  webhookSecret?: string;
-
-  @IsString()
-  @IsOptional()
   @IsIn(['workflow', 'agent', 'crewstudio'])
   targetType?: string;
 

@@ -4,11 +4,14 @@ import {
   ForbiddenException,
   UnauthorizedException,
   BadRequestException,
+  HttpException,
+  HttpStatus,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { AgentMetadataService, isValidObjectId } from '../agents/agent-metadata.service';
 import { AgentsService } from '../agents/agents.service';
 import { WorkflowMetadataService } from '../workflows/workflow-metadata.service';
+import { generateInvoiceNumber } from '../common/invoice-number.util';
 import { PublishMarketplaceItemDto } from './dto/publish-marketplace-item.dto';
 
 @Injectable()
@@ -19,6 +22,18 @@ export class MarketplaceService {
     private readonly agentsService: AgentsService,
     private readonly workflowMetadata: WorkflowMetadataService,
   ) {}
+
+  private sanitizeLegacyMarketplaceItem(item: any, currentUserId?: string | null) {
+    const uid = currentUserId ? String(currentUserId) : null;
+    const ownerId = item?.userId ? String(item.userId) : null;
+    const isOwner = Boolean(uid && ownerId && ownerId === uid);
+    const { userEmail, ...rest } = item || {};
+    return {
+      ...rest,
+      isOwner,
+      ...(isOwner && userEmail ? { userEmail } : {}),
+    };
+  }
 
   private formatPublishedWorkflowAsMarketplaceItem(workflow: any, currentUserId?: string | null) {
     const schema = (workflow.schema ?? {}) as Record<string, any>;
@@ -46,11 +61,11 @@ export class MarketplaceService {
       organizationId: workflow.organizationId ? String(workflow.organizationId) : null,
       owner: {
         name: ownerName,
-        email: ownerEmail,
+        ...(uid && ownerId && ownerId === uid ? { email: ownerEmail } : {}),
       },
       username: handle,
       displayName: ownerName,
-      userEmail: ownerEmail,
+      ...(uid && ownerId && ownerId === uid ? { userEmail: ownerEmail } : {}),
       data: {
         ...schema,
         nodes: Array.isArray(workflow.nodes) ? workflow.nodes : [],
@@ -62,12 +77,6 @@ export class MarketplaceService {
       isPublished: Boolean(workflow.isPublished),
       publishedAt: workflow.publishedAt || workflow.createdAt,
       lastPublishedAt: workflow.lastPublishedAt || workflow.updatedAt,
-      installedBy: installedBy.map((r: any) => ({
-        userId: String(r.userId),
-        userName: r.userName || '',
-        userEmail: r.userEmail || '',
-        installedAt: r.installedAt,
-      })),
       installedCount: installedBy.length,
       isOwner: Boolean(uid && ownerId && ownerId === uid),
       isInstalled: Boolean(uid && installedBy.some((r: any) => String(r.userId) === uid)),
@@ -101,11 +110,11 @@ export class MarketplaceService {
       organizationId: agent.organizationId ? String(agent.organizationId) : null,
       owner: {
         name: ownerName,
-        email: ownerEmail,
+        ...(uid && ownerId && ownerId === uid ? { email: ownerEmail } : {}),
       },
       username: handle,
       displayName: ownerName,
-      userEmail: ownerEmail,
+      ...(uid && ownerId && ownerId === uid ? { userEmail: ownerEmail } : {}),
       data: {
         ...schema,
         model: schema.modelId || schema.model || 'google/gemma-4-12b-qat',
@@ -117,12 +126,6 @@ export class MarketplaceService {
       isPublished: Boolean(agent.isPublished),
       publishedAt: agent.publishedAt || agent.createdAt,
       lastPublishedAt: agent.lastPublishedAt || agent.updatedAt,
-      installedBy: installedBy.map((r: any) => ({
-        userId: String(r.userId),
-        userName: r.userName || '',
-        userEmail: r.userEmail || '',
-        installedAt: r.installedAt,
-      })),
       installedCount: installedBy.length,
       isOwner: Boolean(uid && ownerId && ownerId === uid),
       isInstalled: Boolean(uid && installedBy.some((r: any) => String(r.userId) === uid)),
@@ -288,7 +291,9 @@ export class MarketplaceService {
     );
     const seenWfIds = new Set(workflowItems.map((w) => w.itemId));
 
-    let legacyItems = (legacyWorkflowItems as any[]).filter((item) => !seenWfIds.has(item.itemId));
+    let legacyItems = (legacyWorkflowItems as any[])
+      .filter((item) => !seenWfIds.has(item.itemId))
+      .map((item) => this.sanitizeLegacyMarketplaceItem(item, currentUserId));
     if (filters?.search) {
       const q = filters.search.toLowerCase();
       legacyItems = legacyItems.filter(
@@ -299,25 +304,398 @@ export class MarketplaceService {
       );
     }
 
-    return [...agentItems, ...workflowItems, ...legacyItems];
+    const combined = [...agentItems, ...workflowItems, ...legacyItems];
+    return this.enrichMarketplaceItems(combined, currentUserId);
+  }
+
+  private parsePriceUsd(price?: string | null): number {
+    if (!price) return 0;
+    const lower = String(price).trim().toLowerCase();
+    if (!lower || lower === 'free' || lower === '0' || lower === '$0') return 0;
+    const match = lower.match(/(\d+(?:\.\d+)?)/);
+    return match ? Number(match[1]) : 0;
+  }
+
+  private async enrichMarketplaceItems(items: any[], currentUserId?: string | null) {
+    if (!items.length) return items;
+    const itemIds = items.map((i) => i.itemId || i.id).filter(Boolean);
+
+    const [reviews, purchases] = await Promise.all([
+      this.prisma.marketplaceReview.findMany({
+        where: { itemId: { in: itemIds } },
+      }),
+      currentUserId
+        ? this.prisma.marketplacePurchase.findMany({
+            where: { userId: String(currentUserId), itemId: { in: itemIds } },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const reviewMap = new Map<string, { sum: number; count: number; userRating: number | null }>();
+    for (const r of reviews) {
+      const entry = reviewMap.get(r.itemId) || { sum: 0, count: 0, userRating: null };
+      entry.sum += r.rating;
+      entry.count += 1;
+      if (currentUserId && String(r.userId) === String(currentUserId)) {
+        entry.userRating = r.rating;
+      }
+      reviewMap.set(r.itemId, entry);
+    }
+
+    const purchasedSet = new Set(purchases.map((p) => p.itemId));
+
+    return items.map((item) => {
+      const key = item.itemId || item.id;
+      const rev = reviewMap.get(key);
+      const priceUsd = this.parsePriceUsd(item.price);
+      const isPurchased =
+        priceUsd === 0 || Boolean(item.isOwner) || purchasedSet.has(key);
+      return {
+        ...item,
+        priceUsd,
+        creditsCost: Math.ceil(priceUsd * 100),
+        isPurchased,
+        rating: rev && rev.count > 0 ? (rev.sum / rev.count).toFixed(1) : null,
+        reviewCount: rev?.count ?? 0,
+        userRating: rev?.userRating ?? null,
+      };
+    });
+  }
+
+  private async ensurePaidItemUnlocked(
+    itemId: string,
+    price: string | null | undefined,
+    ownerId: string | null | undefined,
+    userId: string,
+  ) {
+    const priceUsd = this.parsePriceUsd(price);
+    if (priceUsd <= 0) return;
+    if (ownerId && String(ownerId) === String(userId)) return;
+
+    const existingPurchase = await this.prisma.marketplacePurchase.findUnique({
+      where: { userId_itemId: { userId: String(userId), itemId } },
+    });
+    if (!existingPurchase) {
+      throw new HttpException(
+        `Purchase required ($${priceUsd.toFixed(2)}) before installing this item.`,
+        HttpStatus.PAYMENT_REQUIRED,
+      );
+    }
+  }
+
+  async purchaseItem(
+    itemId: string,
+    authUser: any,
+    paymentMethod: 'credits' | 'card' = 'credits',
+  ) {
+    if (!authUser?.id) {
+      throw new UnauthorizedException('Authentication required to purchase marketplace items.');
+    }
+    const userId = String(authUser.id);
+
+    const agent = await this.agentMetadata.findByMastraIdOrId(itemId);
+    const wf = !agent ? await this.workflowMetadata.findByWorkflowIdOrMastraId(itemId) : null;
+    const legacyItem =
+      !agent && !wf
+        ? await this.prisma.marketplaceItem.findFirst({
+            where: isValidObjectId(itemId) ? { OR: [{ itemId }, { id: itemId }] } : { itemId },
+          })
+        : null;
+
+    if (!agent && !wf && !legacyItem) {
+      throw new NotFoundException(`Published marketplace item "${itemId}" not found.`);
+    }
+    const isPublished = agent
+      ? Boolean(agent.isPublished)
+      : wf
+        ? Boolean(wf.isPublished)
+        : Boolean(legacyItem!.isPublished);
+    const itemOwner = agent
+      ? agent.ownerId
+      : wf
+        ? wf.ownerId || wf.userId
+        : legacyItem!.userId;
+    if (!isPublished && (!itemOwner || String(itemOwner) !== userId)) {
+      throw new ForbiddenException('This item is not published in the Marketplace.');
+    }
+
+    const canonicalId = agent
+      ? agent.mastraAgentId
+      : wf
+        ? wf.workflowId
+        : legacyItem!.itemId;
+    const itemType = agent
+      ? 'agent'
+      : wf
+        ? 'workflow'
+        : legacyItem!.type === 'agent'
+          ? 'agent'
+          : 'workflow';
+    const itemName = agent ? agent.name : wf ? wf.name : legacyItem!.name;
+    const priceStr = agent ? agent.price : wf ? wf.price : legacyItem!.price;
+    const ownerId = itemOwner;
+    const priceUsd = this.parsePriceUsd(priceStr);
+
+    if (priceUsd <= 0 || (ownerId && String(ownerId) === userId)) {
+      return this.installItem(canonicalId, authUser);
+    }
+
+    const existingPurchase = await this.prisma.marketplacePurchase.findUnique({
+      where: { userId_itemId: { userId, itemId: canonicalId } },
+    });
+    if (existingPurchase) {
+      return this.installItem(canonicalId, authUser);
+    }
+
+    const creditsCost = Math.ceil(priceUsd * 100);
+    let creditsCharged = 0;
+
+    if (paymentMethod === 'credits') {
+      // Atomic conditional decrement to prevent negative-balance TOCTOU races
+      const deducted = await this.prisma.user.updateMany({
+        where: { id: userId, tokenBalance: { gte: creditsCost } },
+        data: { tokenBalance: { decrement: creditsCost } },
+      });
+      if (deducted.count === 0) {
+        const user = await this.prisma.user.findUnique({
+          where: { id: userId },
+          select: { tokenBalance: true },
+        });
+        const currentBalance = user?.tokenBalance ?? 0;
+        throw new BadRequestException(
+          `Insufficient workspace credits: requires ${creditsCost.toLocaleString()} credits, available ${currentBalance.toLocaleString()}. Top up credits in Billing or pay with a saved card.`,
+        );
+      }
+      const updatedUser = await this.prisma.user.findUnique({
+        where: { id: userId },
+        select: { tokenBalance: true },
+      });
+      creditsCharged = creditsCost;
+      await this.prisma.creditTransaction.create({
+        data: {
+          userId,
+          type: 'purchase',
+          amount: -creditsCost,
+          balanceAfter: updatedUser?.tokenBalance ?? 0,
+          description: `Marketplace purchase: ${itemName}`,
+          referenceId: canonicalId,
+        },
+      });
+    } else if (paymentMethod === 'card') {
+      const savedCard = await this.prisma.paymentMethod.findFirst({
+        where: { userId },
+        orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+      });
+      if (!savedCard) {
+        throw new BadRequestException(
+          'No saved payment method on file. Please add a card in Billing or pay using workspace credits.',
+        );
+      }
+    } else {
+      throw new BadRequestException('Invalid payment method');
+    }
+
+    const now = new Date();
+    const invoiceNumber = generateInvoiceNumber();
+    const invoice = await this.prisma.invoice.create({
+      data: {
+        invoiceNumber,
+        userId,
+        description: `Marketplace Purchase: ${itemName}`,
+        periodLabel: now.toLocaleString('en-US', { month: 'long', year: 'numeric' }),
+        amountUsd: priceUsd,
+        status: 'Paid',
+        lineItems: [
+          {
+            description: `${itemName} (${itemType}) — ${paymentMethod === 'credits' ? `${creditsCost.toLocaleString()} credits` : 'Saved Card'}`,
+            quantity: 1,
+            unitPriceUsd: priceUsd,
+            totalUsd: priceUsd,
+          },
+        ],
+      },
+    });
+
+    let purchase;
+    try {
+      purchase = await this.prisma.marketplacePurchase.create({
+        data: {
+          userId,
+          itemId: canonicalId,
+          itemType,
+          itemName,
+          amountUsd: priceUsd,
+          creditsCharged,
+          paymentMethod,
+          invoiceId: invoice.id,
+        },
+      });
+    } catch (err: any) {
+      // Concurrent duplicate purchase race: refund credits and clean up duplicate invoice
+      if (creditsCharged > 0) {
+        const refundedUser = await this.prisma.user
+          .update({
+            where: { id: userId },
+            data: { tokenBalance: { increment: creditsCharged } },
+            select: { tokenBalance: true },
+          })
+          .catch(() => null);
+        await this.prisma.creditTransaction
+          .create({
+            data: {
+              userId,
+              type: 'refund',
+              amount: creditsCharged,
+              balanceAfter: refundedUser?.tokenBalance ?? 0,
+              description: `Refund duplicate marketplace purchase: ${itemName}`,
+              referenceId: canonicalId,
+            },
+          })
+          .catch(() => {});
+      }
+      await this.prisma.invoice.delete({ where: { id: invoice.id } }).catch(() => {});
+      if (err?.code === 'P2002') {
+        return this.installItem(canonicalId, authUser);
+      }
+      throw err;
+    }
+
+    const installResult = await this.installItem(canonicalId, authUser);
+    return {
+      ...installResult,
+      purchased: true,
+      purchase,
+      invoiceNumber: invoice.invoiceNumber,
+    };
+  }
+
+  async submitReview(
+    itemId: string,
+    authUser: any,
+    body: { rating: number; comment?: string },
+  ) {
+    if (!authUser?.id) {
+      throw new UnauthorizedException('Authentication required to review items.');
+    }
+    const ratingNum = Math.round(Number(body?.rating));
+    if (!Number.isFinite(ratingNum) || ratingNum < 1 || ratingNum > 5) {
+      throw new BadRequestException('Rating must be an integer between 1 and 5.');
+    }
+
+    const agent = await this.agentMetadata.findByMastraIdOrId(itemId);
+    const wf = !agent ? await this.workflowMetadata.findByWorkflowIdOrMastraId(itemId) : null;
+    if (!agent && !wf) {
+      throw new NotFoundException(`Marketplace item "${itemId}" not found.`);
+    }
+    const reviewItemPublished = agent ? Boolean(agent.isPublished) : Boolean(wf!.isPublished);
+    if (!reviewItemPublished) {
+      throw new ForbiddenException('Reviews are only allowed on published Marketplace items.');
+    }
+
+    const canonicalId = agent ? agent.mastraAgentId : wf!.workflowId;
+    const itemType = agent ? 'agent' : 'workflow';
+
+    const review = await this.prisma.marketplaceReview.upsert({
+      where: { userId_itemId: { userId: String(authUser.id), itemId: canonicalId } },
+      update: { rating: ratingNum, comment: body?.comment?.trim() || null },
+      create: {
+        userId: String(authUser.id),
+        itemId: canonicalId,
+        itemType,
+        rating: ratingNum,
+        comment: body?.comment?.trim() || null,
+      },
+    });
+
+    const allReviews = await this.prisma.marketplaceReview.findMany({
+      where: { itemId: canonicalId },
+      select: { rating: true },
+    });
+    const avg =
+      allReviews.length > 0
+        ? (
+            allReviews.reduce((acc, r) => acc + r.rating, 0) / allReviews.length
+          ).toFixed(1)
+        : null;
+
+    if (avg) {
+      if (agent) {
+        await this.prisma.agent.update({
+          where: { id: agent.id },
+          data: { rating: avg },
+        });
+      } else if (wf) {
+        await this.prisma.workflow.update({
+          where: { id: wf.id },
+          data: { rating: avg },
+        });
+      }
+    }
+
+    return {
+      success: true,
+      rating: avg,
+      reviewCount: allReviews.length,
+      review,
+    };
+  }
+
+  async listReviews(itemId: string) {
+    let canonicalId = itemId;
+    const agent = await this.agentMetadata.findByMastraIdOrId(itemId);
+    if (agent) {
+      canonicalId = agent.mastraAgentId;
+    } else {
+      const wf = await this.workflowMetadata.findByWorkflowIdOrMastraId(itemId);
+      if (wf) canonicalId = wf.workflowId;
+    }
+    const candidateIds = Array.from(new Set([canonicalId, itemId]));
+    const reviews = await this.prisma.marketplaceReview.findMany({
+      where: { itemId: candidateIds.length > 1 ? { in: candidateIds } : canonicalId },
+      include: { user: { select: { name: true, email: true } } },
+      orderBy: { updatedAt: 'desc' },
+    });
+    return reviews.map((r) => ({
+      id: r.id,
+      rating: r.rating,
+      comment: r.comment || '',
+      authorName: r.user?.name || r.user?.email?.split('@')[0] || 'User',
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    }));
   }
 
   async findOne(itemId: string, currentUserId?: string | null) {
     const agent = await this.agentMetadata.findByMastraIdOrId(itemId);
     if (agent && agent.isPublished) {
-      return this.formatPublishedAgentAsMarketplaceItem(agent, currentUserId);
+      const [enriched] = await this.enrichMarketplaceItems(
+        [this.formatPublishedAgentAsMarketplaceItem(agent, currentUserId)],
+        currentUserId,
+      );
+      return enriched;
     }
 
     const wf = await this.workflowMetadata.findByWorkflowIdOrMastraId(itemId);
     if (wf && wf.isPublished) {
-      return this.formatPublishedWorkflowAsMarketplaceItem(wf, currentUserId);
+      const [enriched] = await this.enrichMarketplaceItems(
+        [this.formatPublishedWorkflowAsMarketplaceItem(wf, currentUserId)],
+        currentUserId,
+      );
+      return enriched;
     }
 
     const wfItem = await this.prisma.marketplaceItem.findFirst({
-      where: isValidObjectId(itemId) ? { OR: [{ itemId }, { id: itemId }] } : { itemId },
+      where: {
+        ...(isValidObjectId(itemId) ? { OR: [{ itemId }, { id: itemId }] } : { itemId }),
+        isPublished: true,
+      },
     });
     if (wfItem) {
-      return wfItem;
+      const [enriched] = await this.enrichMarketplaceItems(
+        [this.sanitizeLegacyMarketplaceItem(wfItem, currentUserId)],
+        currentUserId,
+      );
+      return enriched;
     }
 
     throw new NotFoundException(`Marketplace item "${itemId}" not found`);
@@ -349,7 +727,7 @@ export class MarketplaceService {
     if (!existing) {
       throw new NotFoundException(`Marketplace item "${itemId}" not found`);
     }
-    if (existing.userId && String(existing.userId) !== String(authUser.id)) {
+    if (!existing.userId || String(existing.userId) !== String(authUser.id)) {
       throw new ForbiddenException(
         'Only the original owner can unpublish or remove this marketplace item.',
       );
@@ -387,6 +765,12 @@ export class MarketplaceService {
           await this.prisma.marketplaceItem.delete({ where: { id: legacyPub.id } }).catch(() => {});
         }
       }
+      await this.ensurePaidItemUnlocked(
+        agent.mastraAgentId,
+        agent.price,
+        agent.ownerId,
+        String(authUser.id),
+      );
       const res = await this.agentMetadata.installAgent(agent.mastraAgentId, authUser.id);
       return {
         success: true,
@@ -424,6 +808,12 @@ export class MarketplaceService {
           await this.prisma.marketplaceItem.delete({ where: { id: legacyPub.id } }).catch(() => {});
         }
       }
+      await this.ensurePaidItemUnlocked(
+        wf.workflowId,
+        wf.price,
+        wf.ownerId || wf.userId,
+        String(authUser.id),
+      );
       const res = await this.workflowMetadata.installWorkflow(wf.workflowId, authUser.id);
       return {
         success: true,
@@ -443,6 +833,13 @@ export class MarketplaceService {
 
     const ownerUserId =
       mpItem.userId && isValidObjectId(mpItem.userId) ? String(mpItem.userId) : String(authUser.id);
+
+    await this.ensurePaidItemUnlocked(
+      mpItem.itemId,
+      mpItem.price,
+      ownerUserId,
+      String(authUser.id),
+    );
 
     if (mpItem.type === 'workflow') {
       const mpData = (mpItem.data ?? {}) as Record<string, any>;
@@ -615,6 +1012,12 @@ export class MarketplaceService {
 
     const agent = await this.agentMetadata.findByMastraIdOrId(itemId);
     if (agent) {
+      const isOwner = Boolean(agent.ownerId && String(agent.ownerId) === String(authUser.id));
+      const isInstalled = Array.isArray(agent.installedBy) &&
+        agent.installedBy.some((e: any) => String(e.userId) === String(authUser.id));
+      if (!agent.isPublished && !isOwner && !isInstalled) {
+        throw new ForbiddenException('You do not have permission to request updates for this agent.');
+      }
       return this.prisma.agentUpdateRequest.create({
         data: {
           itemType: 'agent',
@@ -633,6 +1036,13 @@ export class MarketplaceService {
 
     const wf = await this.workflowMetadata.findByWorkflowIdOrMastraId(itemId);
     if (wf) {
+      const wfOwner = wf.ownerId || wf.userId;
+      const isOwner = Boolean(wfOwner && String(wfOwner) === String(authUser.id));
+      const isInstalled = Array.isArray(wf.installedBy) &&
+        wf.installedBy.some((e: any) => String(e.userId) === String(authUser.id));
+      if (!wf.isPublished && !isOwner && !isInstalled) {
+        throw new ForbiddenException('You do not have permission to request updates for this workflow.');
+      }
       return this.prisma.agentUpdateRequest.create({
         data: {
           itemType: 'workflow',

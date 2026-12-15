@@ -16,6 +16,7 @@ import { CreateLlmConnectionDto } from './dto/create-llm-connection.dto';
 import { TestLlmConnectionDto } from './dto/test-llm-connection.dto';
 import { SyncModelsDto } from './dto/sync-models.dto';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
+import { assertSafeExternalUrlWithDns } from '../common/ssrf.util';
 import type { Request } from 'express';
 
 @Controller('llm-connection')
@@ -42,7 +43,15 @@ export class LlmConnectionController {
    */
   @Get('lm-studio/live-models')
   async getLmStudioLiveModels(@Query('baseUrl') baseUrl?: string) {
-    return this.llmConnectionService.fetchLiveModels('lm-studio', baseUrl || DEFAULT_LM_STUDIO_URL);
+    const resolved = baseUrl
+      ? (
+          await assertSafeExternalUrlWithDns(baseUrl, {
+            allowLocalhost: true,
+            label: 'LM Studio URL',
+          })
+        ).toString()
+      : DEFAULT_LM_STUDIO_URL;
+    return this.llmConnectionService.fetchLiveModels('lm-studio', resolved);
   }
 
   /**
