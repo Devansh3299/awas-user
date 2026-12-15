@@ -17,29 +17,31 @@ async function bootstrap() {
   // Allow larger JSON payloads (e.g. Crew Studio workflow runs with timeline trees / outputs)
   app.useBodyParser('json', { limit: '10mb' });
   app.use(cookieParser());
-  const configuredOrigins = (process.env.CORS_ORIGINS || '')
-    .split(',')
-    .map((s) => s.trim())
+  const normalizeOrigin = (val: string) => val.trim().replace(/\/+$/, '');
+  const configuredOrigins = [
+    ...(process.env.CORS_ORIGINS || '').split(','),
+    process.env.CLIENT_URL || '',
+    process.env.FRONTEND_URL || '',
+    'https://awas-client-app.vercel.app',
+  ]
+    .map(normalizeOrigin)
     .filter(Boolean);
   const configuredCrmOrigins = (process.env.CRM_ORIGINS || '')
     .split(',')
-    .map((s) => s.trim())
+    .map(normalizeOrigin)
     .filter(Boolean);
 
   app.enableCors({
     origin: (origin, callback) => {
       // Allow non-browser / server-to-server requests with no Origin header
       if (!origin) return callback(null, true);
-      if (configuredCrmOrigins.includes(origin)) {
-        return callback(null, true);
-      }
-      if (configuredOrigins.length > 0) {
-        return callback(null, configuredOrigins.includes(origin));
-      }
-      // Default dev allowlist: localhost / 127.0.0.1 / Tauri desktop app origins
+      const cleanOrigin = normalizeOrigin(origin);
       if (
-        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(origin) ||
-        /^tauri:\/\/localhost$/i.test(origin)
+        configuredCrmOrigins.includes(cleanOrigin) ||
+        configuredOrigins.includes(cleanOrigin) ||
+        /^https:\/\/awas-client-app(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(cleanOrigin) ||
+        /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin) ||
+        /^tauri:\/\/localhost$/i.test(cleanOrigin)
       ) {
         return callback(null, true);
       }
@@ -47,6 +49,7 @@ async function bootstrap() {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
+    optionsSuccessStatus: 204,
   });
   app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
   app.useGlobalFilters(new AllExceptionsFilter());
