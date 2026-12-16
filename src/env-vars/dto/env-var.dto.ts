@@ -1,6 +1,8 @@
+import { Transform } from 'class-transformer';
 import { IsArray, IsIn, IsNotEmpty, IsOptional, IsString, Matches } from 'class-validator';
 
 export class CreateEnvVarDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
   @IsNotEmpty()
   @Matches(/^[A-Za-z_][A-Za-z0-9_]*$/, {
@@ -24,6 +26,7 @@ export class CreateEnvVarDto {
 }
 
 export class UpdateEnvVarDto {
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
   @IsOptional()
   @Matches(/^[A-Za-z_][A-Za-z0-9_]*$/, {

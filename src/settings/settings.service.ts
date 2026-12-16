@@ -2,7 +2,7 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
-  UnauthorizedException,
+  ConflictException,
 } from '@nestjs/common';
 import { isValidObjectId } from '../common/object-id.util';
 import { invalidatePatCacheByHash } from '../auth/pat-auth.util';
@@ -69,7 +69,7 @@ export class SettingsService {
     });
 
     if (!user) {
-      throw new NotFoundException(`User ${userId} not found`);
+      throw new NotFoundException('User not found');
     }
 
     let settings = user.settings;
@@ -187,12 +187,33 @@ export class SettingsService {
   /**
    * Update personal profile info in User collection.
    */
+  private normalizeOptionalHttpUrl(value: string, fieldLabel: string): string {
+    const trimmed = value.trim();
+    if (trimmed && !/^https?:\/\//i.test(trimmed)) {
+      throw new BadRequestException(`${fieldLabel} must start with http:// or https://.`);
+    }
+    return trimmed;
+  }
+
+  private async runWithUniqueSlugGuard<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (err: any) {
+      if (err?.code === 'P2002') {
+        throw new ConflictException('That workspace slug is already taken.');
+      }
+      throw err;
+    }
+  }
+
   async updateProfile(userId: string, dto: UpdateProfileDto) {
     const data: any = {};
-    if (dto.name !== undefined) data.name = dto.name;
-    if (dto.jobTitle !== undefined) data.jobTitle = dto.jobTitle;
-    if (dto.bio !== undefined) data.bio = dto.bio;
-    if (dto.avatarUrl !== undefined) data.avatarUrl = dto.avatarUrl;
+    if (dto.name !== undefined) data.name = dto.name.trim();
+    if (dto.jobTitle !== undefined) data.jobTitle = dto.jobTitle.trim();
+    if (dto.bio !== undefined) data.bio = dto.bio.trim();
+    if (dto.avatarUrl !== undefined) {
+      data.avatarUrl = this.normalizeOptionalHttpUrl(dto.avatarUrl, 'Avatar URL');
+    }
 
     const user = await this.prisma.user.update({
       where: { id: userId },
@@ -220,26 +241,36 @@ export class SettingsService {
     });
     if (!user) throw new NotFoundException('User not found');
 
+    const trimmedName = dto.name.trim();
+    if (!trimmedName) {
+      throw new BadRequestException('Organization name is required.');
+    }
+    const trimmedWebsite =
+      dto.website !== undefined ? this.normalizeOptionalHttpUrl(dto.website, 'Website') : undefined;
+    const trimmedIndustry = dto.industry !== undefined ? dto.industry.trim() : undefined;
+
+    const rawSlugSource = dto.slug?.trim() || trimmedName;
     const slug =
-      dto.slug?.trim().toLowerCase() ||
-      dto.name
-        .trim()
+      rawSlugSource
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/(^-|-$)+/g, '') ||
       'org-' + userId.slice(-6);
 
     let organization;
-    if (user.organizationId) {
-      organization = await this.prisma.organization.update({
-        where: { id: user.organizationId },
-        data: {
-          name: dto.name,
-          slug,
-          website: dto.website,
-          industry: dto.industry,
-        },
-      });
+    const organizationId = user.organizationId;
+    if (organizationId) {
+      organization = await this.runWithUniqueSlugGuard(() =>
+        this.prisma.organization.update({
+          where: { id: organizationId },
+          data: {
+            name: trimmedName,
+            slug,
+            website: trimmedWebsite,
+            industry: trimmedIndustry,
+          },
+        }),
+      );
     } else {
       let finalSlug = slug;
       const existing = await this.prisma.organization.findUnique({
@@ -250,15 +281,17 @@ export class SettingsService {
         finalSlug = `${slug}-${Date.now().toString(36).slice(-4)}`;
       }
 
-      organization = await this.prisma.organization.create({
-        data: {
-          name: dto.name,
-          slug: finalSlug,
-          website: dto.website,
-          industry: dto.industry,
-          users: { connect: { id: userId } },
-        },
-      });
+      organization = await this.runWithUniqueSlugGuard(() =>
+        this.prisma.organization.create({
+          data: {
+            name: trimmedName,
+            slug: finalSlug,
+            website: trimmedWebsite,
+            industry: trimmedIndustry,
+            users: { connect: { id: userId } },
+          },
+        }),
+      );
     }
 
     return {
@@ -500,6 +533,11 @@ export class SettingsService {
    * Generate a new personal access token and store hash in apiToken collection.
    */
   async createApiToken(userId: string, dto: CreateApiTokenDto) {
+    const trimmedName = dto.name.trim();
+    if (!trimmedName) {
+      throw new BadRequestException('Token name is required.');
+    }
+
     const randomHex = crypto.randomBytes(24).toString('hex');
     const rawToken = `awas_pat_${randomHex}`;
     const tokenPrefix = `awas_pat_${randomHex.slice(0, 4)}...${randomHex.slice(-4)}`;
@@ -515,7 +553,7 @@ export class SettingsService {
     const record = await this.prisma.apiToken.create({
       data: {
         userId,
-        name: dto.name,
+        name: trimmedName,
         tokenPrefix,
         tokenHash,
         scopes: dto.scopes && dto.scopes.length > 0 ? dto.scopes : ['all'],
@@ -541,15 +579,11 @@ export class SettingsService {
     if (!isValidObjectId(tokenId)) {
       throw new NotFoundException('API token not found');
     }
-    const token = await this.prisma.apiToken.findUnique({
-      where: { id: tokenId },
+    const token = await this.prisma.apiToken.findFirst({
+      where: { id: tokenId, userId },
+      select: { id: true, tokenHash: true },
     });
     if (!token) throw new NotFoundException('API token not found');
-    if (token.userId !== userId) {
-      throw new UnauthorizedException(
-        'You do not have permission to revoke this token',
-      );
-    }
 
     await this.prisma.apiToken.delete({
       where: { id: tokenId },

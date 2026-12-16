@@ -1,3 +1,4 @@
+import { BadRequestException } from '@nestjs/common';
 import { BillingService } from './billing.service';
 
 describe('BillingService', () => {
@@ -188,5 +189,87 @@ describe('BillingService', () => {
     expect(doc.html).toContain('$49.00 USD');
     expect(doc.html).not.toContain('<script>');
     expect(doc.html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+  });
+
+  it('uses server-side catalog pack pricing and ignores tampered client amountUsd', async () => {
+    mockOverviewBase('starter', 6000);
+    prisma.user.update.mockResolvedValue({ id: 'u-1', tokenBalance: 6000 });
+    prisma.invoice.create.mockResolvedValue({ id: 'inv-pack' });
+    prisma.creditTransaction.create.mockResolvedValue({ id: 'tx-pack' });
+
+    const overview = await service.topUpCredits('u-1', { credits: 5000, amountUsd: 1 });
+    expect(prisma.invoice.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ amountUsd: 45 }),
+      }),
+    );
+    expect(overview.creditPacks).toHaveLength(3);
+  });
+
+  it('resumes a canceling paid plan without creating a duplicate invoice', async () => {
+    const now = new Date();
+    prisma.billingSubscription.findUnique
+      .mockResolvedValueOnce({
+        id: 'sub-1',
+        userId: 'u-1',
+        planId: 'pro',
+        status: 'active',
+        monthlyPriceUsd: 49,
+        monthlyTokenQuota: 1_000_000,
+        currentPeriodStart: now,
+        currentPeriodEnd: now,
+        cancelAtPeriodEnd: true,
+      })
+      .mockResolvedValueOnce({
+        id: 'sub-1',
+        userId: 'u-1',
+        planId: 'pro',
+        status: 'active',
+        monthlyPriceUsd: 49,
+        monthlyTokenQuota: 1_000_000,
+        currentPeriodStart: now,
+        currentPeriodEnd: now,
+        cancelAtPeriodEnd: false,
+      });
+    prisma.user.findUnique.mockResolvedValue({ id: 'u-1', tokenBalance: 1000, organizationId: null });
+
+    const res = await service.changePlan('u-1', { planId: 'pro' });
+    expect(prisma.billingSubscription.update).toHaveBeenCalledWith({
+      where: { userId: 'u-1' },
+      data: { cancelAtPeriodEnd: false },
+    });
+    expect(prisma.invoice.create).not.toHaveBeenCalled();
+    expect(res.subscription.cancelAtPeriodEnd).toBe(false);
+  });
+
+  it('rejects pausing auto-renewal on free plan and rejects expired payment cards', async () => {
+    mockOverviewBase('starter', 1000);
+    await expect(
+      service.toggleRenewal('u-1', { cancelAtPeriodEnd: true }),
+    ).rejects.toThrow(BadRequestException);
+
+    const now = new Date();
+    await expect(
+      service.savePaymentMethod('u-1', {
+        brand: 'Visa',
+        last4: '4242',
+        expMonth: 1,
+        expYear: now.getFullYear() - 1,
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('flags overLimit quotas and omits fake pct for unlimited limits', async () => {
+    mockOverviewBase('starter', 1000);
+    prisma.automation.count.mockResolvedValue(7);
+    const starterOverview = await service.getOverview('u-1');
+    const autoBar = starterOverview.usageBars.find((b) => b.label === 'Automations');
+    expect(autoBar).toMatchObject({ used: 7, limit: 5, pct: 100, overLimit: true });
+
+    mockOverviewBase('pro', 10000);
+    prisma.automation.count.mockResolvedValue(25);
+    const proOverview = await service.getOverview('u-1');
+    const proAutoBar = proOverview.usageBars.find((b) => b.label === 'Automations');
+    expect(proAutoBar).toMatchObject({ used: 25, limit: 'Unlimited', pct: null, overLimit: false });
   });
 });
