@@ -6,6 +6,12 @@ import {
 import { PrismaService } from '../prisma/prisma.service';
 import { isValidObjectId } from '../common/object-id.util';
 import { generateInvoiceNumber } from '../common/invoice-number.util';
+import {
+  ChangePlanDto,
+  SavePaymentMethodDto,
+  ToggleRenewalDto,
+  TopUpCreditsDto,
+} from './dto/billing.dto';
 
 function escapeHtml(value: unknown): string {
   return String(value ?? '')
@@ -15,12 +21,19 @@ function escapeHtml(value: unknown): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
-import {
-  ChangePlanDto,
-  SavePaymentMethodDto,
-  ToggleRenewalDto,
-  TopUpCreditsDto,
-} from './dto/billing.dto';
+
+export interface CreditPackSpec {
+  credits: number;
+  amountUsd: number;
+  label: string;
+  savingsLabel?: string;
+}
+
+export const CREDIT_PACKS: CreditPackSpec[] = [
+  { credits: 1_000, amountUsd: 10, label: 'Starter Pack' },
+  { credits: 5_000, amountUsd: 45, label: 'Builder Pack', savingsLabel: 'Save 10%' },
+  { credits: 15_000, amountUsd: 120, label: 'Team Pack', savingsLabel: 'Save 20%' },
+];
 
 export interface PlanSpec {
   id: 'starter' | 'pro' | 'enterprise';
@@ -53,6 +66,7 @@ export const PLAN_CATALOG: PlanSpec[] = [
       '100K monthly tokens',
       '1,000 starter credits',
       'Up to 3 LLM connections',
+      'Up to 2 team members',
       'Encrypted environment variables',
     ],
   },
@@ -235,13 +249,15 @@ export class BillingService {
         limit: plan.automationLimit ?? 'Unlimited',
         pct: plan.automationLimit
           ? Math.min(100, Math.round((automationsCount / plan.automationLimit) * 100))
-          : Math.min(100, automationsCount > 0 ? Math.max(8, automationsCount * 5) : 0),
+          : null,
+        overLimit: plan.automationLimit !== null && automationsCount > plan.automationLimit,
       },
       {
         label: 'Tokens (this month)',
         used: monthlyTokensUsed,
         limit: tokenQuota,
         pct: Math.min(100, Math.round((monthlyTokensUsed / Math.max(1, tokenQuota)) * 100)),
+        overLimit: monthlyTokensUsed > tokenQuota,
       },
       {
         label: 'LLM Connections',
@@ -249,7 +265,9 @@ export class BillingService {
         limit: plan.llmConnectionLimit ?? 'Unlimited',
         pct: plan.llmConnectionLimit
           ? Math.min(100, Math.round((llmConnectionsCount / plan.llmConnectionLimit) * 100))
-          : Math.min(100, llmConnectionsCount > 0 ? Math.max(10, llmConnectionsCount * 15) : 0),
+          : null,
+        overLimit:
+          plan.llmConnectionLimit !== null && llmConnectionsCount > plan.llmConnectionLimit,
       },
       {
         label: 'Team Members',
@@ -257,7 +275,8 @@ export class BillingService {
         limit: plan.teamMemberLimit ?? 'Unlimited',
         pct: plan.teamMemberLimit
           ? Math.min(100, Math.round((teamMembersCount / plan.teamMemberLimit) * 100))
-          : Math.min(100, Math.max(10, teamMembersCount * 10)),
+          : null,
+        overLimit: plan.teamMemberLimit !== null && teamMembersCount > plan.teamMemberLimit,
       },
     ];
 
@@ -294,6 +313,7 @@ export class BillingService {
         ...p,
         current: p.id === subscription.planId,
       })),
+      creditPacks: CREDIT_PACKS,
       invoices: invoices.map((inv) => ({
         id: inv.id,
         invoiceNumber: inv.invoiceNumber,
@@ -311,7 +331,13 @@ export class BillingService {
   async changePlan(userId: string, dto: ChangePlanDto) {
     const plan = this.getPlanSpec(dto.planId);
     const existingSub = await this.ensureSubscription(userId);
-    if (existingSub.planId === plan.id && !existingSub.cancelAtPeriodEnd) {
+    if (existingSub.planId === plan.id) {
+      if (existingSub.cancelAtPeriodEnd) {
+        await this.prisma.billingSubscription.update({
+          where: { userId },
+          data: { cancelAtPeriodEnd: false },
+        });
+      }
       return this.getOverview(userId);
     }
 
@@ -395,7 +421,10 @@ export class BillingService {
   }
 
   async toggleRenewal(userId: string, dto: ToggleRenewalDto) {
-    await this.ensureSubscription(userId);
+    const existingSub = await this.ensureSubscription(userId);
+    if (dto.cancelAtPeriodEnd && existingSub.monthlyPriceUsd <= 0) {
+      throw new BadRequestException('Free plans do not require auto-renewal.');
+    }
     await this.prisma.billingSubscription.update({
       where: { userId },
       data: { cancelAtPeriodEnd: dto.cancelAtPeriodEnd },
@@ -405,8 +434,11 @@ export class BillingService {
 
   async topUpCredits(userId: string, dto: TopUpCreditsDto) {
     const credits = dto.credits;
-    // Always compute pricing server-side (100 credits = $1.00) to prevent client price tampering
-    const amountUsd = Number(((credits / 100) * 1).toFixed(2));
+    // Always compute pricing server-side from catalog packs (or $1.00 / 100 credits) to prevent price tampering
+    const matchedPack = CREDIT_PACKS.find((p) => p.credits === credits);
+    const amountUsd = matchedPack
+      ? matchedPack.amountUsd
+      : Number(((credits / 100) * 1).toFixed(2));
 
     const updatedUser = await this.prisma.user.update({
       where: { id: userId },
@@ -452,6 +484,16 @@ export class BillingService {
   }
 
   async savePaymentMethod(userId: string, dto: SavePaymentMethodDto) {
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentMonth = now.getMonth() + 1;
+    if (
+      dto.expYear < currentYear ||
+      (dto.expYear === currentYear && dto.expMonth < currentMonth)
+    ) {
+      throw new BadRequestException('Card expiration date is in the past.');
+    }
+
     await this.prisma.paymentMethod.updateMany({
       where: { userId },
       data: { isDefault: false },
@@ -553,6 +595,19 @@ export class BillingService {
     );
     const safeEmail = escapeHtml(user?.email || '');
     const safePeriod = escapeHtml(invoice.periodLabel);
+    const normalizedStatus = String(invoice.status || '').toLowerCase();
+    const badgeColors =
+      normalizedStatus === 'paid'
+        ? { bg: '#ecfdf5', fg: '#047857', border: '#a7f3d0' }
+        : normalizedStatus === 'pending' || normalizedStatus === 'open'
+          ? { bg: '#fffbeb', fg: '#b45309', border: '#fde68a' }
+          : { bg: '#fff1f2', fg: '#be123c', border: '#fecdd3' };
+    const totalLabel =
+      normalizedStatus === 'paid'
+        ? 'Total Paid'
+        : normalizedStatus === 'refunded'
+          ? 'Total Refunded'
+          : 'Total Due';
 
     const html = `<!doctype html>
 <html lang="en">
@@ -565,7 +620,7 @@ export class BillingService {
     .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 1px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 24px; }
     h1 { margin: 0; font-size: 22px; }
     .muted { color: #64748b; font-size: 13px; margin-top: 4px; }
-    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+    .badge { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; background: ${badgeColors.bg}; color: ${badgeColors.fg}; border: 1px solid ${badgeColors.border}; }
     table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 13px; }
     th, td { padding: 12px 8px; border-bottom: 1px solid #e2e8f0; text-align: left; }
     th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: #64748b; }
@@ -591,7 +646,7 @@ export class BillingService {
       </thead>
       <tbody>${rowsHtml}</tbody>
     </table>
-    <div class="total">Total Paid: $${invoice.amountUsd.toFixed(2)} USD</div>
+    <div class="total">${totalLabel}: $${invoice.amountUsd.toFixed(2)} USD</div>
   </div>
 </body>
 </html>`;

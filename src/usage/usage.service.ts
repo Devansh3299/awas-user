@@ -64,18 +64,24 @@ export class UsageService {
 
   private calcTrend(current: number, previous: number): number | null {
     if (previous === 0) {
-      return current > 0 ? 100 : 0;
+      return current > 0 ? null : 0;
     }
     return Math.round(((current - previous) / previous) * 100);
   }
 
   async getSummary(userId: string, periodRaw = '30d') {
+    const DAY_MS = 24 * 60 * 60 * 1000;
     const days = periodRaw === '7d' ? 7 : periodRaw === '90d' ? 90 : 30;
     const period = `${days}d`;
 
     const now = new Date();
-    const startCurrent = new Date(now.getTime() - days * 24 * 60 * 60 * 1000);
-    const startPrev = new Date(startCurrent.getTime() - days * 24 * 60 * 60 * 1000);
+    const startOfTodayUtc = Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth(),
+      now.getUTCDate(),
+    );
+    const startCurrent = new Date(startOfTodayUtc - (days - 1) * DAY_MS);
+    const startPrev = new Date(startCurrent.getTime() - days * DAY_MS);
 
     // Fetch UsageEvents first with a narrow projection; only query legacy fallback tables if empty
     const usageEvents = await this.prisma.usageEvent.findMany({
@@ -225,25 +231,40 @@ export class UsageService {
     const curr = sumStats(currentEvents);
     const prev = sumStats(prevEvents);
 
-    // Build daily buckets across requested period (max 30 visual bars for 90d via 3-day buckets or daily for 7d/30d)
+    // Build UTC calendar-day buckets ending on today (daily for 7d/30d, 3-day buckets for 90d)
     const bucketCount = days === 90 ? 30 : days;
-    const bucketSpanMs = (days * 24 * 60 * 60 * 1000) / bucketCount;
+    const bucketDays = days / bucketCount;
+    const bucketSpanMs = bucketDays * DAY_MS;
+    const startCurrentMs = startCurrent.getTime();
     const dailySeries = Array.from({ length: bucketCount }, (_, i) => {
-      const bucketStart = new Date(startCurrent.getTime() + i * bucketSpanMs);
-      const bucketEnd = new Date(startCurrent.getTime() + (i + 1) * bucketSpanMs);
-      const inBucket = currentEvents.filter(
-        (r) => r.timestamp >= bucketStart && r.timestamp < bucketEnd,
-      );
+      const bucketStart = new Date(startCurrentMs + i * bucketSpanMs);
+      const bucketEnd = new Date(startCurrentMs + (i + 1) * bucketSpanMs - DAY_MS);
       return {
         date: bucketStart.toISOString().slice(0, 10),
-        runs: inBucket.length,
-        tokens: inBucket.reduce((acc, r) => acc + r.tokens, 0),
-        costUsd: Number(inBucket.reduce((acc, r) => acc + r.costUsd, 0).toFixed(4)),
+        endDate: bucketDays > 1 ? bucketEnd.toISOString().slice(0, 10) : undefined,
+        runs: 0,
+        tokens: 0,
+        costUsd: 0,
       };
     });
+    for (const r of currentEvents) {
+      const idx = Math.min(
+        bucketCount - 1,
+        Math.max(0, Math.floor((r.timestamp.getTime() - startCurrentMs) / bucketSpanMs)),
+      );
+      dailySeries[idx].runs += 1;
+      dailySeries[idx].tokens += r.tokens;
+      dailySeries[idx].costUsd += r.costUsd;
+    }
+    for (const bucket of dailySeries) {
+      bucket.costUsd = Number(bucket.costUsd.toFixed(4));
+    }
 
     // Top agents/entities in selected period
-    const byEntity = new Map<string, { entityId: string; agent: string; runs: number; tokens: number }>();
+    const byEntity = new Map<
+      string,
+      { entityId: string; agent: string; runs: number; tokens: number; costUsd: number }
+    >();
     for (const r of currentEvents) {
       const key = r.entityId || r.entityName;
       const existing = byEntity.get(key) || {
@@ -251,9 +272,11 @@ export class UsageService {
         agent: r.entityName,
         runs: 0,
         tokens: 0,
+        costUsd: 0,
       };
       existing.runs += 1;
       existing.tokens += r.tokens;
+      existing.costUsd += r.costUsd;
       byEntity.set(key, existing);
     }
 
@@ -263,7 +286,8 @@ export class UsageService {
     const maxRuns = sortedTop[0]?.runs || 1;
     const topAgents = sortedTop.map((item) => ({
       ...item,
-      pct: Math.max(5, Math.round((item.runs / maxRuns) * 100)),
+      costUsd: Number(item.costUsd.toFixed(4)),
+      pct: Math.max(4, Math.round((item.runs / maxRuns) * 100)),
     }));
 
     return {
@@ -282,6 +306,7 @@ export class UsageService {
       },
       dailySeries,
       topAgents,
+      totalEntities: byEntity.size,
     };
   }
 }

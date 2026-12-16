@@ -1,7 +1,11 @@
 import {
   encryptSecret,
+  encryptTrimmedSecret,
   decryptSecret,
+  tryDecryptSecret,
+  resolveStoredSecret,
   maskSecretValue,
+  maskStoredSecret,
 } from './crypto.util';
 
 describe('crypto.util', () => {
@@ -67,5 +71,54 @@ describe('crypto.util', () => {
       if (prevJwt === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevJwt;
     }
+  });
+
+  it('trims whitespace in candidate decryption keys to match getEncryptionKey', () => {
+    const prevVault = process.env.VAULT_ENCRYPTION_KEY;
+    try {
+      process.env.VAULT_ENCRYPTION_KEY = '  padded-vault-key-123  ';
+      const encrypted = encryptSecret('trimmed-secret-value');
+      expect(decryptSecret(encrypted)).toBe('trimmed-secret-value');
+    } finally {
+      if (prevVault === undefined) delete process.env.VAULT_ENCRYPTION_KEY;
+      else process.env.VAULT_ENCRYPTION_KEY = prevVault;
+    }
+  });
+
+  it('returns unreadable=true from tryDecryptSecret on tampered or mismatched ciphertext without throwing', () => {
+    expect(tryDecryptSecret('')).toEqual({ value: '', unreadable: false });
+    expect(tryDecryptSecret(null)).toEqual({ value: '', unreadable: false });
+    const encrypted = encryptSecret('ok-secret');
+    expect(tryDecryptSecret(encrypted)).toEqual({ value: 'ok-secret', unreadable: false });
+    const parts = encrypted.split(':');
+    parts[4] = Buffer.from('bad').toString('base64');
+    expect(tryDecryptSecret(parts.join(':'))).toEqual({ value: '', unreadable: true });
+  });
+
+  it('encrypts trimmed secrets, falls back across unreadable candidates, and never masks raw ciphertext', () => {
+    expect(encryptTrimmedSecret('')).toBeUndefined();
+    expect(encryptTrimmedSecret('   ')).toBeUndefined();
+    const trimmedCipher = encryptTrimmedSecret('  sk-live-1234567890  ');
+    expect(trimmedCipher).toBeDefined();
+    expect(decryptSecret(trimmedCipher)).toBe('sk-live-1234567890');
+
+    const badParts = trimmedCipher!.split(':');
+    badParts[4] = Buffer.from('corrupt').toString('base64');
+    const badCipher = badParts.join(':');
+
+    expect(resolveStoredSecret(null, undefined, '')).toEqual({ hasSecret: false, unreadable: false });
+    expect(resolveStoredSecret(badCipher, trimmedCipher)).toEqual({
+      hasSecret: true,
+      value: 'sk-live-1234567890',
+      unreadable: false,
+    });
+    expect(resolveStoredSecret(badCipher)).toEqual({ hasSecret: true, unreadable: true });
+
+    expect(maskStoredSecret(badCipher)).toEqual({ hasSecret: true, masked: null, unreadable: true });
+    expect(maskStoredSecret(trimmedCipher)).toEqual({
+      hasSecret: true,
+      masked: maskSecretValue('sk-live-1234567890'),
+      unreadable: false,
+    });
   });
 });

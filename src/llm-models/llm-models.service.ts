@@ -4,9 +4,10 @@ import { PrismaService } from '../prisma/prisma.service';
 import { SaveModelConfigDto } from './dto/save-model-config.dto';
 import { LlmConnectionService } from '../llm-connection/llm-connection.service';
 import {
-  encryptSecret,
-  decryptSecret,
+  encryptTrimmedSecret,
   maskSecretValue,
+  maskStoredSecret,
+  resolveStoredSecret,
 } from '../common/crypto.util';
 import { assertSafeExternalUrlWithDns } from '../common/ssrf.util';
 import { invalidateUserLlmCache } from '../common/user-llm-cache.util';
@@ -131,14 +132,12 @@ export class LlmModelsService {
     private readonly llmConnectionService: LlmConnectionService,
   ) {}
 
-  // ── 1. List all providers with status derived from Mastra env context ────────
+  // ── 1. List all providers with runtime status and saved vault config ─────────
 
   /**
    * Returns the static provider catalogue enriched with:
-   * - `isActiveInMastra`: whether the provider key is currently active in Mastra.
-   * - User's saved config (apiKey masked, baseUrl, modelId, isEnabled, etc.)
-   * We attempt to fetch active provider info from Mastra's /api/models endpoint
-   * (if it exists). On failure we fall back to the static catalogue.
+   * - `isActive`: whether the provider is currently reachable or verified.
+   * - User's saved config (masked API key, baseUrl, modelId, isEnabled, etc.)
    */
   async getProviders(userId: string) {
     // Fetch user's saved configs from both modelConfig and llmConnection
@@ -150,6 +149,10 @@ export class LlmModelsService {
     const connectionMap = new Map(llmConnections.map((c) => [c.providerId, c]));
 
     // Prepare probe inputs before launching LM Studio, Ollama, and Gemini probes concurrently
+    const lmsConn = connectionMap.get('lm-studio');
+    const lmsSaved = configMap.get('lm-studio');
+    const lmsUrl = lmsConn?.baseUrl || lmsSaved?.baseUrl || undefined;
+
     const ollamaConn = connectionMap.get('ollama');
     const ollamaSaved = configMap.get('ollama');
     const ollamaUrl = (
@@ -161,14 +164,15 @@ export class LlmModelsService {
 
     const geminiConn = connectionMap.get('gemini');
     const geminiSaved = configMap.get('gemini');
+    const geminiKeyInfo = resolveStoredSecret(geminiConn?.apiKey, geminiSaved?.apiKey);
     const geminiPlainKey =
-      this.decodeApiKey(geminiConn?.apiKey || geminiSaved?.apiKey) ||
+      geminiKeyInfo.value ||
       process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
       process.env.GEMINI_API_KEY ||
       '';
 
     const [lmsProbe, ollamaProbe, geminiProbe] = await Promise.allSettled([
-      this.llmConnectionService.fetchLiveModels('lm-studio'),
+      this.llmConnectionService.fetchLiveModels('lm-studio', lmsUrl),
       this.probeOllamaModels(ollamaUrl),
       geminiPlainKey && !geminiPlainKey.includes('your-')
         ? this.fetchLiveGeminiModels(geminiPlainKey)
@@ -251,8 +255,16 @@ export class LlmModelsService {
           }));
       }
 
-      const rawKey = conn?.apiKey || saved?.apiKey;
-      const plainKey = this.decodeApiKey(rawKey);
+      const keyInfo =
+        provider.providerId === 'gemini'
+          ? geminiKeyInfo
+          : resolveStoredSecret(conn?.apiKey, saved?.apiKey);
+      if (keyInfo.unreadable) {
+        this.logger.warn(
+          `Stored API key for provider "${provider.providerId}" (user ${userId}) could not be decrypted with the current vault key.`,
+        );
+      }
+      const plainKey = keyInfo.value;
       const baseUrl = conn?.baseUrl || saved?.baseUrl || (provider.providerId === 'lm-studio' ? 'http://127.0.0.1:1234/v1' : undefined);
       const modelId = conn?.modelId || saved?.modelId || models[0]?.modelId;
       const isLms = provider.providerId === 'lm-studio';
@@ -261,14 +273,17 @@ export class LlmModelsService {
         ? (isLmStudioReachable ? (conn?.testStatus || 'ok') : 'error')
         : isOllama
           ? (isOllamaReachable ? (conn?.testStatus || 'ok') : (conn?.testStatus || saved?.testStatus))
-          : (conn?.testStatus || saved?.testStatus);
+          : keyInfo.unreadable
+            ? 'error'
+            : (conn?.testStatus || saved?.testStatus);
 
       const isProviderActive = isLms
         ? isLmStudioReachable
         : isOllama
           ? isOllamaReachable
           : Boolean(
-              (conn?.testStatus === 'ok' || saved?.testStatus === 'ok') &&
+              !keyInfo.unreadable &&
+                (conn?.testStatus === 'ok' || saved?.testStatus === 'ok') &&
                 (conn?.isEnabled ?? saved?.isEnabled ?? true),
             );
 
@@ -277,13 +292,13 @@ export class LlmModelsService {
         models,
         // Active status derived from real connectivity and saved test state
         isActive: isProviderActive,
-        isActiveInMastra: isProviderActive,
         activeModelId: isProviderActive ? modelId : null,
         // User's saved config
         userConfig: (saved || conn)
           ? {
-              hasApiKey: !!rawKey,
-              apiKeyMasked: plainKey ? this.maskKey(plainKey) : (rawKey ? this.maskKey(rawKey) : null),
+              hasApiKey: keyInfo.hasSecret,
+              apiKeyMasked: plainKey ? maskSecretValue(plainKey) : null,
+              apiKeyUnreadable: keyInfo.unreadable,
               baseUrl,
               modelId,
               isEnabled: conn?.isEnabled ?? saved?.isEnabled ?? true,
@@ -310,8 +325,7 @@ export class LlmModelsService {
     // Mask API keys before returning, preferring rich llmConnection data
     return configs.map((c) => {
       const conn = connMap.get(c.providerId);
-      const rawKey = conn?.apiKey || c.apiKey;
-      const plainKey = this.decodeApiKey(rawKey);
+      const masked = maskStoredSecret(conn?.apiKey, c.apiKey);
       return {
         ...c,
         name: conn?.name,
@@ -319,7 +333,9 @@ export class LlmModelsService {
         modelId: conn?.modelId || c.modelId,
         availableModels: conn?.availableModels,
         latencyMs: conn?.latencyMs,
-        apiKey: plainKey ? this.maskKey(plainKey) : (rawKey ? this.maskKey(rawKey) : null),
+        hasApiKey: masked.hasSecret,
+        apiKeyUnreadable: masked.unreadable,
+        apiKey: masked.masked,
       };
     });
   }
@@ -329,8 +345,8 @@ export class LlmModelsService {
   async saveConfig(userId: string, dto: SaveModelConfigDto) {
     const { providerId, apiKey, baseUrl, modelId, isEnabled, isDefault } = dto;
 
-    // Encrypt API key at rest using AES-256-GCM
-    const encodedKey = apiKey ? encryptSecret(apiKey) : undefined;
+    // Encrypt trimmed API key at rest using AES-256-GCM
+    const encodedKey = encryptTrimmedSecret(apiKey);
     const defaultUrl = providerId === 'lm-studio' ? (baseUrl || 'http://127.0.0.1:1234/v1') : baseUrl;
     if (defaultUrl) {
       await assertSafeExternalUrlWithDns(defaultUrl, {
@@ -400,32 +416,30 @@ export class LlmModelsService {
     }
 
     invalidateUserLlmCache(userId);
-    const plainSavedKey = this.decodeApiKey(config.apiKey);
+    const maskedSaved = maskStoredSecret(config.apiKey);
     return {
       ...config,
-      apiKey: plainSavedKey ? this.maskKey(plainSavedKey) : null,
+      hasApiKey: maskedSaved.hasSecret,
+      apiKeyUnreadable: maskedSaved.unreadable,
+      apiKey: maskedSaved.masked,
     };
   }
 
   // ── 4. Delete a config ───────────────────────────────────────────────────────
 
   async deleteConfig(userId: string, providerId: string) {
-    const existing = await this.prisma.modelConfig.findUnique({
-      where: { userId_providerId: { userId, providerId } },
-    });
-    if (!existing) {
+    const where = { userId_providerId: { userId, providerId } };
+    const [existingConfig, existingConn] = await Promise.all([
+      this.prisma.modelConfig.findUnique({ where, select: { id: true } }),
+      this.prisma.llmConnection.findUnique({ where, select: { id: true } }),
+    ]);
+    if (!existingConfig && !existingConn) {
       throw new NotFoundException(`No config found for provider "${providerId}"`);
     }
-    await this.prisma.modelConfig.delete({
-      where: { userId_providerId: { userId, providerId } },
-    });
-    try {
-      await this.prisma.llmConnection.delete({
-        where: { userId_providerId: { userId, providerId } },
-      });
-    } catch {
-      // ignore
-    }
+    await Promise.all([
+      existingConfig ? this.prisma.modelConfig.delete({ where }) : Promise.resolve(),
+      existingConn ? this.prisma.llmConnection.delete({ where }) : Promise.resolve(),
+    ]);
     invalidateUserLlmCache(userId);
     return { deleted: true, providerId };
   }
@@ -440,25 +454,36 @@ export class LlmModelsService {
     let resolvedApiKey = apiKey?.trim() ? apiKey.trim() : undefined;
     let resolvedBaseUrl = baseUrl;
     let resolvedModelId = modelId;
+    let savedKeyUnreadable = false;
 
     if (userId) {
       try {
         const [saved, conn] = await Promise.all([
-          this.prisma.modelConfig.findUnique({ where: { userId_providerId: { userId, providerId } } }),
-          this.prisma.llmConnection.findUnique({ where: { userId_providerId: { userId, providerId } } }),
+          this.prisma.modelConfig.findUnique({
+            where: { userId_providerId: { userId, providerId } },
+            select: { apiKey: true, baseUrl: true, modelId: true },
+          }),
+          this.prisma.llmConnection.findUnique({
+            where: { userId_providerId: { userId, providerId } },
+            select: { apiKey: true, baseUrl: true, modelId: true },
+          }),
         ]);
 
-        if (!resolvedApiKey) {
-          const raw = conn?.apiKey || saved?.apiKey;
-          if (raw) {
-            resolvedApiKey = this.decodeApiKey(raw);
-          }
-        }
         if (!resolvedBaseUrl) {
           resolvedBaseUrl = conn?.baseUrl || saved?.baseUrl || undefined;
         }
         if (!resolvedModelId) {
           resolvedModelId = conn?.modelId || saved?.modelId || undefined;
+        }
+        if (!resolvedApiKey) {
+          const keyInfo = resolveStoredSecret(conn?.apiKey, saved?.apiKey);
+          resolvedApiKey = keyInfo.value;
+          savedKeyUnreadable = keyInfo.unreadable;
+          if (savedKeyUnreadable) {
+            this.logger.warn(
+              `Saved API key for provider "${providerId}" (user ${userId}) could not be decrypted during testConnection.`,
+            );
+          }
         }
       } catch (err) {
         this.logger.warn(`Could not resolve user saved credentials for test: ${err.message}`);
@@ -470,7 +495,9 @@ export class LlmModelsService {
       return {
         success: false,
         latencyMs: 0,
-        message: `No API key configured for ${provider.displayName || providerId}. Please enter or save your API key.`,
+        message: savedKeyUnreadable
+          ? `Saved API key for ${provider.displayName || providerId} could not be decrypted by the Secure Vault. Verify your vault key configuration or enter a new API key.`
+          : `No API key configured for ${provider.displayName || providerId}. Please enter or save your API key.`,
       };
     }
 
@@ -823,15 +850,5 @@ export class LlmModelsService {
 
     this.geminiModelsInFlight.set(cacheKey, promise);
     return promise;
-  }
-
-  private decodeApiKey(key?: string | null): string | undefined {
-    if (!key) return undefined;
-    const decrypted = decryptSecret(key);
-    return decrypted || undefined;
-  }
-
-  private maskKey(key: string): string {
-    return maskSecretValue(key);
   }
 }

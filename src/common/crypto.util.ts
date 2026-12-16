@@ -32,7 +32,9 @@ function getCandidateDecryptionKeys(): Buffer[] {
     process.env.ENCRYPTION_KEY,
     process.env.JWT_SECRET,
     ...(process.env.NODE_ENV === 'production' ? [] : ['awas-dev-vault-encryption-key-change-me']),
-  ].filter((v): v is string => Boolean(v && v.trim()));
+  ]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .filter(Boolean);
 
   const unique = Array.from(new Set(rawCandidates));
   return unique.map(deriveKey);
@@ -103,6 +105,77 @@ export function decryptSecret(stored: string | null | undefined): string {
     // Fall through to raw string
   }
   return stored;
+}
+
+export interface SafeDecryptResult {
+  value: string;
+  unreadable: boolean;
+}
+
+/**
+ * Safely decrypts a stored secret without throwing when the ciphertext is
+ * malformed or encrypted under a different vault key.
+ */
+export function tryDecryptSecret(stored: string | null | undefined): SafeDecryptResult {
+  if (!stored) return { value: '', unreadable: false };
+  try {
+    return { value: decryptSecret(stored), unreadable: false };
+  } catch {
+    return { value: '', unreadable: true };
+  }
+}
+
+export interface ResolvedSecretResult {
+  hasSecret: boolean;
+  value?: string;
+  unreadable: boolean;
+}
+
+export interface MaskedSecretResult {
+  hasSecret: boolean;
+  masked: string | null;
+  unreadable: boolean;
+}
+
+/**
+ * Trims and encrypts an optional secret, returning undefined when blank or absent.
+ */
+export function encryptTrimmedSecret(value?: string | null): string | undefined {
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  return trimmed ? encryptSecret(trimmed) : undefined;
+}
+
+/**
+ * Resolves the first readable ciphertext from candidate stored values.
+ * Flags `unreadable: true` only when at least one candidate was stored and all failed decryption.
+ */
+export function resolveStoredSecret(
+  ...candidates: Array<string | null | undefined>
+): ResolvedSecretResult {
+  let sawCandidate = false;
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    sawCandidate = true;
+    const res = tryDecryptSecret(candidate);
+    if (!res.unreadable) {
+      return { hasSecret: true, value: res.value || undefined, unreadable: false };
+    }
+  }
+  return { hasSecret: sawCandidate, unreadable: sawCandidate };
+}
+
+/**
+ * Safely returns masked display metadata for stored secret candidate(s) without masking raw ciphertext.
+ */
+export function maskStoredSecret(
+  ...candidates: Array<string | null | undefined>
+): MaskedSecretResult {
+  const info = resolveStoredSecret(...candidates);
+  return {
+    hasSecret: info.hasSecret,
+    masked: info.value ? maskSecretValue(info.value) : null,
+    unreadable: info.unreadable,
+  };
 }
 
 /**
