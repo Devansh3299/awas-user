@@ -43,12 +43,19 @@ function deriveCategoryFromId(wfId) {
   return 'Workflow';
 }
 
-function buildCanvasFromSteps(wfId, wf) {
+function buildCanvasFromSteps(wfId, wf, agentNameById = new Map()) {
   const stepsObj = wf?.steps && typeof wf.steps === 'object' ? wf.steps : {};
   const stepEntries = Object.entries(stepsObj);
   if (stepEntries.length === 0) {
     return { nodes: [], edges: [] };
   }
+
+  const wfDescAgentsMatch = String(wf?.description || '').match(/\(Agents:\s*([^)]+)\)/i);
+  const wfAgentIds = wfDescAgentsMatch?.[1]
+    ? wfDescAgentsMatch[1].split(',').map((s) => s.trim()).filter(Boolean)
+    : Array.isArray(wf?.metadata?.agents)
+      ? wf.metadata.agents.map((s) => String(s).trim()).filter(Boolean)
+      : [];
 
   const nodes = [
     {
@@ -65,14 +72,34 @@ function buildCanvasFromSteps(wfId, wf) {
   let prevId = `trigger-${wfId}`;
   stepEntries.forEach(([stepKey, step], idx) => {
     const nodeId = `step-${wfId}-${idx}`;
+    const desc = step?.description || `Execute workflow step ${stepKey}`;
+    const descAgentMatch = String(desc).match(/\(([a-z0-9][a-z0-9-]*-agent)(?:\s*\|[^)]*)?\)/i);
+    const explicitStepAgent = step?.agentId || step?.metadata?.agentId || descAgentMatch?.[1]?.trim() || '';
+    const stepMetaAgents = Array.isArray(step?.metadata?.agents)
+      ? step.metadata.agents.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+    const stepAgentId = explicitStepAgent || stepMetaAgents[0] || wfAgentIds[0] || '';
+    const stepAgentName = stepAgentId
+      ? agentNameById.get(String(stepAgentId).toLowerCase()) ||
+        String(stepAgentId).replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+      : '';
+    const multiAgentIds = !explicitStepAgent
+      ? stepMetaAgents.length > 1
+        ? stepMetaAgents
+        : wfAgentIds.length > 1
+          ? wfAgentIds
+          : []
+      : [];
     nodes.push({
       id: nodeId,
       type: 'taskNode',
       position: { x: 380 + idx * 340, y: 200 },
       data: {
         name: step?.id || stepKey,
-        description: step?.description || `Execute workflow step ${stepKey}`,
+        description: desc,
         stepId: step?.id || stepKey,
+        ...(stepAgentId ? { agentId: stepAgentId, assignedAgent: stepAgentName } : {}),
+        ...(multiAgentIds.length > 1 ? { agentIds: multiAgentIds } : {}),
       },
     });
     edges.push({
@@ -185,6 +212,13 @@ async function main() {
     console.warn('Note reading legacy marketplaceInstall:', err.message);
   }
 
+  const dbAgents = await prisma.agent.findMany({ select: { id: true, mastraAgentId: true, name: true } }).catch(() => []);
+  const agentNameById = new Map();
+  for (const a of dbAgents) {
+    if (a.mastraAgentId && a.name) agentNameById.set(String(a.mastraAgentId).toLowerCase(), a.name);
+    if (a.id && a.name) agentNameById.set(String(a.id).toLowerCase(), a.name);
+  }
+
   const allRuntimeIds = new Set(runtimeList.map((w) => String(w?.id || '').trim().toLowerCase()));
   const eligibleList = runtimeList.filter((w) => !isInternalOrDuplicateWorkflow(w, allRuntimeIds));
 
@@ -241,7 +275,7 @@ async function main() {
     const fallbackCanvas =
       existingNodes.length > 0
         ? { nodes: existingNodes, edges: existingEdges }
-        : buildCanvasFromSteps(mastraWorkflowId, rt);
+        : buildCanvasFromSteps(mastraWorkflowId, rt, agentNameById);
 
     const category =
       legacyPub?.category ||
