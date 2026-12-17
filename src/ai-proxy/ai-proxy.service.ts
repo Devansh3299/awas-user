@@ -89,6 +89,9 @@ function inferProviderFromModelId(modelId?: string | null): string {
     return 'lm-studio';
   }
   if (raw.startsWith('google/') || raw.startsWith('gemini')) return 'gemini';
+  if (raw.startsWith('anthropic/') || raw.startsWith('anthropic:') || raw.startsWith('claude')) {
+    return 'anthropic';
+  }
   if (
     raw.startsWith('mistral') ||
     raw.startsWith('codestral') ||
@@ -141,6 +144,9 @@ function inferStoredModelSpec(
   if (resolved === 'gemini') {
     return { provider: 'google', name: model.replace(/^google\//i, '') };
   }
+  if (resolved === 'anthropic') {
+    return { provider: 'anthropic', name: model.replace(/^anthropic[/:]/i, '') };
+  }
   if (resolved === 'groq') {
     return { provider: 'groq', name: model.replace(/^groq\//i, '') };
   }
@@ -165,7 +171,9 @@ function inferStoredModelSpec(
 function defaultModelForProvider(providerId: string): string {
   switch (normalizeProviderAlias(providerId)) {
     case 'gemini':
-      return 'google/gemini-2.5-flash';
+      return 'google/gemini-3.5-flash';
+    case 'anthropic':
+      return 'anthropic/claude-sonnet-4-6';
     case 'groq':
       return 'llama-3.3-70b-versatile';
     case 'openai':
@@ -2515,12 +2523,28 @@ export class AiProxyService {
     allowNotFound = false,
   ): Promise<void> {
     const baseUrl = getMastraBaseUrl();
-    const checkRes = await fetch(
-      `${baseUrl}/api/memory/threads/${encodeURIComponent(threadId)}`,
-      { headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(5000) },
-    ).catch(() => null);
+    const url = `${baseUrl}/api/memory/threads/${encodeURIComponent(threadId)}`;
+    let checkRes: Response | null = null;
+    let lastErr: unknown = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        checkRes = await fetch(url, {
+          headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(15_000),
+        });
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    }
 
     if (!checkRes) {
+      const reason = lastErr instanceof Error ? lastErr.message : String(lastErr ?? 'unknown');
+      console.warn(`[AiProxy] assertMemoryThreadOwnership failed for ${threadId}: ${reason}`);
       throw new BadGatewayException('Failed to verify thread ownership. Please try again.');
     }
     if (checkRes.status === 404) {

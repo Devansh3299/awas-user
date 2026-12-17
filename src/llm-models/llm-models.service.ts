@@ -11,6 +11,7 @@ import {
 import { assertSafeExternalUrlWithDns } from '../common/ssrf.util';
 import { invalidateUserLlmCache } from '../common/user-llm-cache.util';
 import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
+import { getMastraBaseUrl } from '../config/mastra.config';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Static provider catalogue — the source-of-truth list for the UI
@@ -41,12 +42,27 @@ export const PROVIDER_CATALOGUE = [
     supportsBaseUrl: false,
     docsUrl: 'https://aistudio.google.com/app/apikey',
     models: [
-      { modelId: 'google/gemini-2.5-flash', label: 'Gemini 2.5 Flash', contextWindow: 1048576, recommended: true },
-      { modelId: 'google/gemini-2.5-pro', label: 'Gemini 2.5 Pro', contextWindow: 1048576, recommended: false },
-      { modelId: 'google/gemini-2.0-flash', label: 'Gemini 2.0 Flash', contextWindow: 1048576, recommended: false },
-      { modelId: 'google/gemini-2.0-flash-lite', label: 'Gemini 2.0 Flash Lite', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-3.5-flash', label: 'Gemini 3.5 Flash', contextWindow: 1048576, recommended: true },
+      { modelId: 'google/gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-3.1-flash-lite', label: 'Gemini 3.1 Flash Lite', contextWindow: 1048576, recommended: false },
+      { modelId: 'google/gemini-3-flash-preview', label: 'Gemini 3 Flash Preview', contextWindow: 1048576, recommended: false },
     ],
     envVars: ['GOOGLE_GENERATIVE_AI_API_KEY'],
+  },
+  {
+    providerId: 'anthropic',
+    displayName: 'Anthropic Claude',
+    description: 'Anthropic Claude frontier reasoning & coding models (configured server-side in Mastra).',
+    requiresApiKey: true,
+    supportsBaseUrl: false,
+    docsUrl: 'https://console.anthropic.com/settings/keys',
+    models: [
+      { modelId: 'anthropic/claude-sonnet-4-6', label: 'Claude Sonnet 4.6', contextWindow: 200000, recommended: true },
+      { modelId: 'anthropic/claude-sonnet-5-5', label: 'Claude Sonnet 5.5', contextWindow: 200000, recommended: false },
+      { modelId: 'anthropic/claude-opus-4-7', label: 'Claude Opus 4.7', contextWindow: 200000, recommended: false },
+      { modelId: 'anthropic/claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5', contextWindow: 200000, recommended: false },
+    ],
+    envVars: ['ANTHROPIC_API_KEY'],
   },
   {
     providerId: 'ollama',
@@ -167,13 +183,35 @@ export class LlmModelsService {
       process.env.GEMINI_API_KEY ||
       '';
 
-    const [lmsProbe, ollamaProbe, geminiProbe] = await Promise.allSettled([
+    const [lmsProbe, ollamaProbe, geminiProbe, mastraProvidersProbe] = await Promise.allSettled([
       this.llmConnectionService.fetchLiveModels('lm-studio'),
       this.probeOllamaModels(ollamaUrl),
       geminiPlainKey && !geminiPlainKey.includes('your-')
         ? this.fetchLiveGeminiModels(geminiPlainKey)
         : Promise.resolve([]),
+      fetch(`${getMastraBaseUrl()}/api/agents/providers`, {
+        headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(2500),
+      })
+        .then(async (r) => (r.ok ? r.json() : null))
+        .catch(() => null),
     ]);
+
+    const mastraConnectedProviders = new Set<string>();
+    if (mastraProvidersProbe.status === 'fulfilled' && mastraProvidersProbe.value) {
+      const rawList = Array.isArray(mastraProvidersProbe.value)
+        ? mastraProvidersProbe.value
+        : Array.isArray(mastraProvidersProbe.value?.providers)
+          ? mastraProvidersProbe.value.providers
+          : [];
+      for (const mp of rawList) {
+        if (mp?.connected === true && typeof mp?.id === 'string') {
+          const id = mp.id.toLowerCase();
+          mastraConnectedProviders.add(id);
+          if (id === 'google') mastraConnectedProviders.add('gemini');
+        }
+      }
+    }
 
     let liveLmStudioModels: any[] = [];
     let isLmStudioReachable = false;
@@ -263,13 +301,16 @@ export class LlmModelsService {
           ? (isOllamaReachable ? (conn?.testStatus || 'ok') : (conn?.testStatus || saved?.testStatus))
           : (conn?.testStatus || saved?.testStatus);
 
+      const isMastraServerConnected =
+        provider.providerId === 'anthropic' && mastraConnectedProviders.has('anthropic');
       const isProviderActive = isLms
         ? isLmStudioReachable
         : isOllama
           ? isOllamaReachable
           : Boolean(
-              (conn?.testStatus === 'ok' || saved?.testStatus === 'ok') &&
-                (conn?.isEnabled ?? saved?.isEnabled ?? true),
+              isMastraServerConnected ||
+                ((conn?.testStatus === 'ok' || saved?.testStatus === 'ok') &&
+                  (conn?.isEnabled ?? saved?.isEnabled ?? true)),
             );
 
       return {
@@ -795,9 +836,9 @@ export class LlmModelsService {
               label: m.displayName || rawName,
               contextWindow: Number(m.inputTokenLimit) || 1048576,
               recommended:
-                rawName === 'gemini-2.5-flash' ||
-                rawName === 'gemini-2.5-pro' ||
-                rawName === 'gemini-2.0-flash',
+                rawName === 'gemini-3.5-flash' ||
+                rawName === 'gemini-3.5-flash-lite' ||
+                rawName === 'gemini-3.1-flash-lite',
             };
           })
           // Newest / recommended Gemini models first
