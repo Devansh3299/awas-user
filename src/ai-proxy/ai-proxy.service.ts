@@ -1,5 +1,6 @@
 import {
   Injectable,
+  Logger,
   BadRequestException,
   BadGatewayException,
   UnauthorizedException,
@@ -11,7 +12,7 @@ import { TokensService } from '../tokens/tokens.service';
 import { AgentMetadataService, isSystemAgentId } from '../agents/agent-metadata.service';
 import { WorkflowMetadataService } from '../workflows/workflow-metadata.service';
 import { UsageService } from '../usage/usage.service';
-import { decryptSecret } from '../common/crypto.util';
+import { tryDecryptSecret } from '../common/crypto.util';
 import { assertSafeExternalUrl, assertSafeExternalUrlWithDns } from '../common/ssrf.util';
 import { isValidObjectId } from '../common/object-id.util';
 import { getUserLlmBundle } from '../common/user-llm-cache.util';
@@ -240,9 +241,26 @@ export function normalizeAgentExecutionBody(body: any) {
 
 @Injectable()
 export class AiProxyService {
+  private readonly logger = new Logger(AiProxyService.name);
   private agentCache: { data: any[]; timestamp: number } | null = null;
   private workflowCache: { data: any; timestamp: number } | null = null;
   private readonly CACHE_TTL_MS = 10_000;
+
+  private decryptProviderApiKey(
+    rawKey: string | null | undefined,
+    providerId: string,
+    userId: string,
+    isDefault = false,
+  ): string | undefined {
+    const dec = tryDecryptSecret(rawKey);
+    if (dec.unreadable) {
+      const label = isDefault ? 'default cloud provider' : 'provider';
+      this.logger.warn(
+        `Stored API key for ${label} "${providerId}" (user ${userId}) could not be decrypted with the current vault key.`,
+      );
+    }
+    return !dec.unreadable && dec.value ? dec.value : undefined;
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -1661,6 +1679,7 @@ export class AiProxyService {
           const isLocalProvider = targetProvider === 'lm-studio' || targetProvider === 'ollama';
           if (matched) {
             const rawKey = specificConn?.apiKey || specificConfig?.apiKey;
+            const apiKey = this.decryptProviderApiKey(rawKey, targetProvider, userId);
             return {
               providerId: targetProvider,
               modelId:
@@ -1674,7 +1693,7 @@ export class AiProxyService {
                   : targetProvider === 'lm-studio'
                     ? 'http://127.0.0.1:1234/v1'
                     : ''),
-              apiKey: rawKey ? decryptSecret(rawKey) || undefined : undefined,
+              apiKey,
               executionMode: isLocalProvider ? 'local' : 'cloud',
             };
           }
@@ -1718,6 +1737,7 @@ export class AiProxyService {
         if (cloudConn) {
           const isLocal =
             cloudConn.providerId === 'lm-studio' || cloudConn.providerId === 'ollama';
+          const apiKey = this.decryptProviderApiKey(cloudConn.apiKey, cloudConn.providerId, userId, true);
           return {
             providerId: cloudConn.providerId,
             modelId:
@@ -1729,7 +1749,7 @@ export class AiProxyService {
                 : cloudConn.providerId === 'lm-studio'
                   ? 'http://127.0.0.1:1234/v1'
                   : ''),
-            apiKey: cloudConn.apiKey ? decryptSecret(cloudConn.apiKey) || undefined : undefined,
+            apiKey,
             executionMode: isLocal ? 'local' : 'cloud',
           };
         }

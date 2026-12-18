@@ -3,7 +3,7 @@ import * as net from 'net';
 import { promises as dns } from 'dns';
 import { PrismaService } from '../prisma/prisma.service';
 import { EnvVarsService } from '../env-vars/env-vars.service';
-import { encryptSecret, decryptSecret, maskSecretValue } from '../common/crypto.util';
+import { encryptSecret, tryDecryptSecret, maskSecretValue } from '../common/crypto.util';
 import { assertSafeExternalUrlWithDns, assertSafeHostWithDns } from '../common/ssrf.util';
 import { sanitizePlatformErrorMessage } from '../core/filters/all-exceptions.filter';
 import { getMastraBaseUrl } from '../config/mastra.config';
@@ -359,17 +359,20 @@ export class ToolsService {
         const conn = conns.find((c) => c.toolId === toolId) || conns.find((c) => c.toolId === connectorId);
         if (conn) {
           if (conn.token) {
-            credentials.token = decryptSecret(conn.token);
+            const dec = tryDecryptSecret(conn.token);
+            if (!dec.unreadable && dec.value) credentials.token = dec.value;
           }
           if (conn.apiKey) {
-            credentials.apiKey = decryptSecret(conn.apiKey);
+            const dec = tryDecryptSecret(conn.apiKey);
+            if (!dec.unreadable && dec.value) credentials.apiKey = dec.value;
           }
           if (conn.config && typeof conn.config === 'object') {
             const rawCfg = { ...(conn.config as Record<string, any>) };
             if (typeof rawCfg.databaseUrl === 'string' && rawCfg.databaseUrl.trim()) {
-              try {
-                rawCfg.databaseUrl = decryptSecret(rawCfg.databaseUrl);
-              } catch {
+              const dec = tryDecryptSecret(rawCfg.databaseUrl);
+              if (!dec.unreadable && dec.value) {
+                rawCfg.databaseUrl = dec.value;
+              } else {
                 delete rawCfg.databaseUrl;
               }
             }
@@ -442,11 +445,8 @@ export class ToolsService {
     return connections.map((c) => {
       const safeDecrypt = (val?: string | null) => {
         if (!val) return '';
-        try {
-          return decryptSecret(val);
-        } catch {
-          return '';
-        }
+        const res = tryDecryptSecret(val);
+        return res.unreadable ? '' : res.value;
       };
       const rawToken = safeDecrypt(c.token);
       const rawApiKey = safeDecrypt(c.apiKey);
@@ -593,9 +593,18 @@ export class ToolsService {
     const savedConn = await this.prisma.toolConnection.findFirst({
       where: { userId, toolId },
     });
+    let savedCredentialUnreadable = false;
     if (savedConn) {
-      if (!token && savedConn.token) token = decryptSecret(savedConn.token);
-      if (!apiKey && savedConn.apiKey) apiKey = decryptSecret(savedConn.apiKey);
+      if (!token && savedConn.token) {
+        const dec = tryDecryptSecret(savedConn.token);
+        if (dec.unreadable) savedCredentialUnreadable = true;
+        else if (dec.value) token = dec.value;
+      }
+      if (!apiKey && savedConn.apiKey) {
+        const dec = tryDecryptSecret(savedConn.apiKey);
+        if (dec.unreadable) savedCredentialUnreadable = true;
+        else if (dec.value) apiKey = dec.value;
+      }
       config = { ...((savedConn.config as Record<string, any>) || {}), ...config };
     }
 
@@ -622,6 +631,12 @@ export class ToolsService {
         timestamp: new Date().toISOString(),
       };
     };
+
+    if (savedCredentialUnreadable && !secret) {
+      return fail(
+        'Saved credentials could not be decrypted by the Secure Vault. Verify your vault key configuration or re-enter your credentials.',
+      );
+    }
 
     try {
       let successMessage = '';
@@ -714,11 +729,13 @@ export class ToolsService {
         const rawStoredDbUrl = config.databaseUrl || secret;
         let dbUrlStr = '';
         if (rawStoredDbUrl) {
-          try {
-            dbUrlStr = decryptSecret(String(rawStoredDbUrl));
-          } catch {
-            dbUrlStr = String(rawStoredDbUrl);
+          const dec = tryDecryptSecret(String(rawStoredDbUrl));
+          if (dec.unreadable) {
+            return fail(
+              'Saved database connection URL could not be decrypted by the Secure Vault. Verify your vault key configuration or re-enter it.',
+            );
           }
+          dbUrlStr = dec.value;
         }
         if (!dbUrlStr) return fail('No database connection URL provided.');
         let parsed: URL;

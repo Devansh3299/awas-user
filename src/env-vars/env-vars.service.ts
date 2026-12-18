@@ -1,33 +1,37 @@
 import {
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
-  decryptSecret,
   encryptSecret,
   maskSecretValue,
+  tryDecryptSecret,
 } from '../common/crypto.util';
 import { isValidObjectId } from '../common/object-id.util';
 import { CreateEnvVarDto, UpdateEnvVarDto } from './dto/env-var.dto';
 
 @Injectable()
 export class EnvVarsService {
+  private readonly logger = new Logger(EnvVarsService.name);
+
   constructor(private readonly prisma: PrismaService) {}
 
   private serialize(row: any, reveal = false) {
-    let plaintext = '';
-    try {
-      plaintext = decryptSecret(row.encryptedValue);
-    } catch {
-      plaintext = '';
+    const { value: plaintext, unreadable } = tryDecryptSecret(row.encryptedValue);
+    if (unreadable) {
+      this.logger.warn(
+        `Environment variable "${row.key}" (${row.scope}) could not be decrypted with the current vault key.`,
+      );
     }
     return {
       id: row.id,
       key: row.key,
-      maskedValue: maskSecretValue(plaintext),
-      ...(reveal ? { value: plaintext } : {}),
+      maskedValue: unreadable ? '' : maskSecretValue(plaintext),
+      valueUnreadable: unreadable,
+      ...(reveal ? { value: unreadable ? '' : plaintext } : {}),
       scope: row.scope,
       tags: Array.isArray(row.tags) ? row.tags : [],
       createdAt: row.createdAt,
@@ -155,27 +159,26 @@ export class EnvVarsService {
     const rows = await this.prisma.envVar.findMany({ where: { userId } });
     const envMap: Record<string, string> = {};
 
-    // Apply Global first
-    for (const row of rows) {
-      if (row.scope === 'Global') {
-        try {
-          envMap[row.key] = decryptSecret(row.encryptedValue);
-        } catch {
-          // skip corrupt entry
+    // Deterministic precedence: Global first, then ordered override scopes
+    const scopeOrder = preferredScope
+      ? preferredScope === 'Global'
+        ? ['Global']
+        : ['Global', preferredScope]
+      : process.env.NODE_ENV === 'production'
+        ? ['Global', 'Development', 'Production']
+        : ['Global', 'Production', 'Development'];
+
+    for (const targetScope of scopeOrder) {
+      for (const row of rows) {
+        if (row.scope !== targetScope) continue;
+        const { value, unreadable } = tryDecryptSecret(row.encryptedValue);
+        if (unreadable) {
+          this.logger.warn(
+            `Skipping unreadable environment variable "${row.key}" (${row.scope}) during resolution.`,
+          );
+          continue;
         }
-      }
-    }
-    // Override with specific scope (or all remaining scopes if none preferred)
-    for (const row of rows) {
-      if (
-        row.scope !== 'Global' &&
-        (!preferredScope || row.scope === preferredScope)
-      ) {
-        try {
-          envMap[row.key] = decryptSecret(row.encryptedValue);
-        } catch {
-          // skip corrupt entry
-        }
+        envMap[row.key] = value;
       }
     }
     return envMap;

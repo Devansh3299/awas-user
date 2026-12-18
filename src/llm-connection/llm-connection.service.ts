@@ -1,10 +1,10 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { CreateLlmConnectionDto } from './dto/create-llm-connection.dto';
 import {
-  encryptSecret,
-  decryptSecret,
-  maskSecretValue,
+  encryptTrimmedSecret,
+  maskStoredSecret,
+  resolveStoredSecret,
 } from '../common/crypto.util';
 import { assertSafeExternalUrlWithDns } from '../common/ssrf.util';
 import { invalidateUserLlmCache } from '../common/user-llm-cache.util';
@@ -16,6 +16,7 @@ import * as path from 'path';
 import * as fs from 'fs';
 
 const execFileAsync = promisify(execFile);
+const GEMINI_EXCLUDED_RE = /(-tts|-image|nano-banana|lyria|transcribe|robotics|computer-use|embed)/i;
 
 export const DEFAULT_LM_STUDIO_URL = process.env.LM_STUDIO_BASE_URL || 'http://127.0.0.1:1234/v1';
 
@@ -200,20 +201,30 @@ export class LlmConnectionService {
           isLoaded: m.isLoaded ?? false,
           params: m.params,
         }));
-      } else if (connection?.availableModels && Array.isArray(connection.availableModels)) {
-        models = (connection.availableModels as any[]).map((m) => ({
-          modelId: typeof m === 'string' ? m : m.modelId || m.id,
-          label: typeof m === 'string' ? m : m.label || m.name || m.modelId || m.id,
-          contextWindow: m.contextWindow || 8192,
-          recommended: Boolean(m.recommended),
-          device: m.device || m.primaryDevice,
-          deviceTag: m.deviceTag,
-          devices: m.devices,
-          isRemote: m.isRemote ?? false,
-          isLoaded: m.isLoaded ?? false,
-          params: m.params,
-        }));
+      } else if (connection?.availableModels && Array.isArray(connection.availableModels) && connection.availableModels.length > 0) {
+        const filtered = (connection.availableModels as any[])
+          .filter((m) => {
+            const id = typeof m === 'string' ? m : String(m?.modelId || m?.id || '');
+            return m?.type !== 'embedding' && !/embed/i.test(id);
+          })
+          .map((m) => ({
+            modelId: typeof m === 'string' ? m : m.modelId || m.id,
+            label: typeof m === 'string' ? m : m.label || m.name || m.modelId || m.id,
+            contextWindow: m.contextWindow || 8192,
+            recommended: Boolean(m.recommended),
+            device: m.device || m.primaryDevice,
+            deviceTag: m.deviceTag,
+            devices: m.devices,
+            isRemote: m.isRemote ?? false,
+            isLoaded: m.isLoaded ?? false,
+            params: m.params,
+          }));
+        if (filtered.length > 0) {
+          models = filtered;
+        }
       }
+
+      const maskedKey = connection ? maskStoredSecret(connection.apiKey) : null;
 
       return {
         ...catalogItem,
@@ -226,10 +237,11 @@ export class LlmConnectionService {
             modelId: connection.modelId,
             isEnabled: connection.isEnabled,
             isDefault: connection.isDefault,
-            hasApiKey: !!connection.apiKey,
-            apiKeyMasked: connection.apiKey ? this.maskKey(connection.apiKey) : null,
+            hasApiKey: maskedKey!.hasSecret,
+            apiKeyMasked: maskedKey!.masked,
+            apiKeyUnreadable: maskedKey!.unreadable,
             lastTested: connection.lastTested,
-            testStatus: isLmStudio && !isLmStudioRunning ? 'error' : connection.testStatus,
+            testStatus: isLmStudio && !isLmStudioRunning ? 'error' : maskedKey!.unreadable ? 'error' : connection.testStatus,
             latencyMs: connection.latencyMs,
             availableModelsCount: Array.isArray(connection.availableModels)
               ? connection.availableModels.length
@@ -272,9 +284,12 @@ export class LlmConnectionService {
       };
     }
 
+    const masked = maskStoredSecret(connection.apiKey);
     return {
       ...connection,
-      apiKey: connection.apiKey ? this.maskKey(connection.apiKey) : null,
+      hasApiKey: masked.hasSecret,
+      apiKeyUnreadable: masked.unreadable,
+      apiKey: masked.masked,
     };
   }
 
@@ -284,7 +299,7 @@ export class LlmConnectionService {
   async saveConnection(userId: string, dto: CreateLlmConnectionDto) {
     const { providerId, name, apiKey, baseUrl, modelId, availableModels, isEnabled, isDefault } = dto;
 
-    const encodedKey = apiKey ? encryptSecret(apiKey) : undefined;
+    const encodedKey = encryptTrimmedSecret(apiKey);
     const defaultUrl = providerId === 'lm-studio' ? (baseUrl || DEFAULT_LM_STUDIO_URL) : baseUrl;
     if (defaultUrl) {
       await assertSafeExternalUrlWithDns(defaultUrl, {
@@ -357,9 +372,12 @@ export class LlmConnectionService {
     }
 
     invalidateUserLlmCache(userId);
+    const masked = maskStoredSecret(connection.apiKey);
     return {
       ...connection,
-      apiKey: connection.apiKey ? this.maskKey(connection.apiKey) : null,
+      hasApiKey: masked.hasSecret,
+      apiKeyUnreadable: masked.unreadable,
+      apiKey: masked.masked,
     };
   }
 
@@ -367,25 +385,20 @@ export class LlmConnectionService {
    * Delete connection from `llmConnection` MongoDB collection.
    */
   async deleteConnection(userId: string, providerId: string) {
-    const existing = await this.prisma.llmConnection.findUnique({
-      where: { userId_providerId: { userId, providerId } },
-    });
+    const where = { userId_providerId: { userId, providerId } };
+    const [existingConn, existingConfig] = await Promise.all([
+      this.prisma.llmConnection.findUnique({ where, select: { id: true } }),
+      this.prisma.modelConfig.findUnique({ where, select: { id: true } }),
+    ]);
 
-    if (!existing) {
+    if (!existingConn && !existingConfig) {
       throw new NotFoundException(`No LLM connection found for provider "${providerId}"`);
     }
 
-    await this.prisma.llmConnection.delete({
-      where: { userId_providerId: { userId, providerId } },
-    });
-
-    try {
-      await this.prisma.modelConfig.delete({
-        where: { userId_providerId: { userId, providerId } },
-      });
-    } catch {
-      // ignore
-    }
+    await Promise.all([
+      existingConn ? this.prisma.llmConnection.delete({ where }) : Promise.resolve(),
+      existingConfig ? this.prisma.modelConfig.delete({ where }) : Promise.resolve(),
+    ]);
 
     invalidateUserLlmCache(userId);
     return { deleted: true, providerId };
@@ -721,18 +734,27 @@ export class LlmConnectionService {
       if (!resp.ok) throw new Error(`Google Gemini returned status ${resp.status}`);
       const data = await resp.json();
       const models = (data?.models || [])
-        .filter((m: any) => m.supportedGenerationMethods?.includes('generateContent'))
+        .filter((m: any) => {
+          if (!m?.supportedGenerationMethods?.includes('generateContent')) return false;
+          const rawId = String(m?.name || '').replace(/^models\//, '');
+          if (!rawId || GEMINI_EXCLUDED_RE.test(rawId)) return false;
+          return rawId.startsWith('gemini-') || rawId.startsWith('gemma-');
+        })
         .map((m: any) => {
-          const rawId = m.name.replace(/^models\//, '');
+          const rawId = String(m.name).replace(/^models\//, '');
           return {
             id: `google/${rawId}`,
             modelId: `google/${rawId}`,
             name: m.displayName || rawId,
             label: m.displayName || rawId,
-            contextWindow: m.inputTokenLimit || 1000000,
-            recommended: rawId.includes('2.0-flash') || rawId.includes('1.5-pro'),
+            contextWindow: Number(m.inputTokenLimit) || 1048576,
+            recommended:
+              rawId === 'gemini-2.5-flash' ||
+              rawId === 'gemini-2.5-pro' ||
+              rawId === 'gemini-2.0-flash',
           };
-        });
+        })
+        .reverse();
       return {
         success: true,
         count: models.length,
@@ -759,11 +781,15 @@ export class LlmConnectionService {
     if (!resolvedApiKey) {
       const savedConfig = await this.prisma.modelConfig.findUnique({
         where: { userId_providerId: { userId, providerId } },
+        select: { apiKey: true },
       });
-      const rawKey = existing?.apiKey || savedConfig?.apiKey;
-      if (rawKey) {
-        resolvedApiKey = this.decodeApiKey(rawKey);
+      const keyInfo = resolveStoredSecret(existing?.apiKey, savedConfig?.apiKey);
+      if (keyInfo.unreadable) {
+        throw new BadRequestException(
+          'Saved API key could not be decrypted by the Secure Vault. Verify your vault key configuration or enter a new API key.',
+        );
       }
+      resolvedApiKey = keyInfo.value;
     }
 
     const resolvedBaseUrl = baseUrl || existing?.baseUrl || undefined;
@@ -804,6 +830,7 @@ export class LlmConnectionService {
     });
     invalidateUserLlmCache(userId);
 
+    const masked = maskStoredSecret(updated.apiKey);
     return {
       success: true,
       providerId,
@@ -812,8 +839,9 @@ export class LlmConnectionService {
       modelId: updated.modelId,
       connection: {
         ...updated,
-        apiKey: updated.apiKey ? this.maskKey(updated.apiKey) : null,
-        hasApiKey: Boolean(updated.apiKey),
+        apiKey: masked.masked,
+        hasApiKey: masked.hasSecret,
+        apiKeyUnreadable: masked.unreadable,
       },
     };
   }
@@ -832,22 +860,35 @@ export class LlmConnectionService {
     let resolvedApiKey = apiKey?.trim() ? apiKey.trim() : undefined;
     let resolvedBaseUrl = baseUrl;
     let resolvedModelId = modelId;
+    let savedKeyUnreadable = false;
 
     if (userId) {
       try {
         const [conn, saved] = await Promise.all([
-          this.prisma.llmConnection.findUnique({ where: { userId_providerId: { userId, providerId } } }),
-          this.prisma.modelConfig.findUnique({ where: { userId_providerId: { userId, providerId } } }),
+          this.prisma.llmConnection.findUnique({
+            where: { userId_providerId: { userId, providerId } },
+            select: { apiKey: true, baseUrl: true, modelId: true },
+          }),
+          this.prisma.modelConfig.findUnique({
+            where: { userId_providerId: { userId, providerId } },
+            select: { apiKey: true, baseUrl: true, modelId: true },
+          }),
         ]);
-        if (!resolvedApiKey) {
-          const raw = conn?.apiKey || saved?.apiKey;
-          if (raw) resolvedApiKey = this.decodeApiKey(raw);
-        }
         if (!resolvedBaseUrl) {
           resolvedBaseUrl = conn?.baseUrl || saved?.baseUrl || undefined;
         }
         if (!resolvedModelId) {
           resolvedModelId = conn?.modelId || saved?.modelId || undefined;
+        }
+        if (!resolvedApiKey) {
+          const keyInfo = resolveStoredSecret(conn?.apiKey, saved?.apiKey);
+          resolvedApiKey = keyInfo.value;
+          savedKeyUnreadable = keyInfo.unreadable;
+          if (savedKeyUnreadable) {
+            this.logger.warn(
+              `Saved API key for provider "${providerId}" (user ${userId}) could not be decrypted during testConnection.`,
+            );
+          }
         }
       } catch (err) {
         this.logger.warn(`Could not resolve credentials for testConnection: ${err.message}`);
@@ -859,7 +900,9 @@ export class LlmConnectionService {
       return {
         success: false,
         latencyMs: 0,
-        message: `No API key configured for ${catalogItem.displayName || providerId}. Please enter or save your API key.`,
+        message: savedKeyUnreadable
+          ? `Saved API key for ${catalogItem.displayName || providerId} could not be decrypted by the Secure Vault. Verify your vault key configuration or enter a new API key.`
+          : `No API key configured for ${catalogItem.displayName || providerId}. Please enter or save your API key.`,
       };
     }
 
@@ -1003,15 +1046,4 @@ export class LlmConnectionService {
     }
   }
 
-  private decodeApiKey(key?: string | null): string | undefined {
-    if (!key) return undefined;
-    const decrypted = decryptSecret(key);
-    return decrypted || undefined;
-  }
-
-  private maskKey(key: string): string {
-    if (!key) return '';
-    const plain = this.decodeApiKey(key) || key;
-    return maskSecretValue(plain);
-  }
 }

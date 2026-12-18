@@ -1,4 +1,8 @@
-import { BadRequestException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  NotFoundException,
+} from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { SettingsService } from './settings.service';
 
@@ -21,6 +25,15 @@ describe('SettingsService', () => {
       workflow: { findMany: jest.fn().mockResolvedValue([]) },
       agent: { findMany: jest.fn().mockResolvedValue([]) },
       automation: { findMany: jest.fn().mockResolvedValue([]) },
+      organization: {
+        update: jest.fn(),
+        findUnique: jest.fn(),
+        create: jest.fn(),
+      },
+      apiToken: {
+        findFirst: jest.fn(),
+        delete: jest.fn(),
+      },
     };
     service = new SettingsService(prisma);
   });
@@ -137,5 +150,25 @@ describe('SettingsService', () => {
     expect(bundle.agents[0].agentId).toBe('custom-researcher');
     expect(bundle.agents[0].installedCount).toBe(1);
     expect(bundle.automations[0].hasWebhookSecret).toBe(true);
+  });
+
+  it('maps duplicate organization slug P2002 to ConflictException and rejects unsafe website URLs', async () => {
+    prisma.user.findUnique.mockResolvedValue({ id: 'u-1', organizationId: 'org-1' });
+    await expect(
+      service.updateOrganization('u-1', { name: 'Acme', website: 'javascript:alert(1)' }),
+    ).rejects.toThrow(BadRequestException);
+
+    prisma.organization.update.mockRejectedValue({ code: 'P2002' });
+    await expect(
+      service.updateOrganization('u-1', { name: 'Acme', slug: 'taken-slug' }),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('returns NotFoundException (not 401) when revoking a token not owned by the user', async () => {
+    prisma.apiToken.findFirst.mockResolvedValue(null);
+    await expect(
+      service.revokeApiToken('u-1', '507f1f77bcf86cd799439042'),
+    ).rejects.toThrow(NotFoundException);
+    expect(prisma.apiToken.delete).not.toHaveBeenCalled();
   });
 });

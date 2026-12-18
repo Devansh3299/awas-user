@@ -69,6 +69,38 @@ describe('EnvVarsService', () => {
     const revealed = await service.revealOne('user-1', validId);
     expect(revealed.value).toBe('sk-live-9876543210');
     expect(revealed.maskedValue).toBe('sk-l••••••••3210');
+    expect(revealed.valueUnreadable).toBe(false);
+  });
+
+  it('flags unreadable encrypted env vars without throwing and skips them in resolveUserEnvMap', async () => {
+    const validId = '507f1f77bcf86cd799439012';
+    const tampered = encryptSecret('secret-value').split(':');
+    tampered[4] = Buffer.from('corrupt').toString('base64');
+    const badCiphertext = tampered.join(':');
+
+    const row = {
+      id: validId,
+      userId: 'user-1',
+      key: 'BROKEN_SECRET',
+      encryptedValue: badCiphertext,
+      scope: 'Global',
+      tags: [],
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    };
+    prisma.envVar.findMany.mockResolvedValue([row]);
+    prisma.envVar.findFirst.mockResolvedValue(row);
+
+    const listed = await service.findAll('user-1');
+    expect(listed[0].maskedValue).toBe('');
+    expect(listed[0].valueUnreadable).toBe(true);
+
+    const revealed = await service.revealOne('user-1', validId);
+    expect(revealed.value).toBe('');
+    expect(revealed.valueUnreadable).toBe(true);
+
+    const envMap = await service.resolveUserEnvMap('user-1');
+    expect(envMap).toEqual({});
   });
 
   it('throws NotFoundException when revealing non-existent var', async () => {

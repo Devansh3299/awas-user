@@ -73,4 +73,27 @@ describe('UsageService', () => {
     expect(prisma.workflowRun.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.chatMessage.findMany).toHaveBeenCalledTimes(1);
   });
+
+  it('aligns dailySeries UTC buckets through today and returns null trend when previous period was empty', async () => {
+    const now = new Date();
+    const todayIso = now.toISOString().slice(0, 10);
+    prisma.usageEvent.findMany.mockResolvedValue([
+      {
+        createdAt: now,
+        entityId: 'agent-today',
+        entityName: 'Today Agent',
+        totalTokens: 500,
+        latencyMs: 200,
+        costUsd: 0.0003,
+      },
+    ]);
+
+    const res = await service.getSummary('u-1', '7d');
+    expect(res.dailySeries).toHaveLength(7);
+    expect(res.dailySeries[6].date).toBe(todayIso);
+    expect(res.dailySeries[6].runs).toBe(1);
+    expect(res.summary.trends.runs).toBeNull();
+    expect(res.totalEntities).toBe(1);
+    expect(res.topAgents[0].costUsd).toBe(0.0003);
+  });
 });

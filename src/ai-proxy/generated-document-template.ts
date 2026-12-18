@@ -733,7 +733,7 @@ function buildInteractiveBodySnippet(title: string, initialModel: string): strin
               var lms = list.find(function (p) { return p.providerId === 'lm-studio'; });
               if (lms && Array.isArray(lms.models) && lms.models.length && !lmModels.length) {
                 lmModels = lms.models.map(function (m) { return { id: m.modelId, label: m.label || m.modelId, provider: 'LM Studio', isLocal: true }; });
-                isLmLive = Boolean(lms.isActiveInMastra || (lms.userConfig && lms.userConfig.testStatus === 'ok'));
+                isLmLive = Boolean(lms.isActive || (lms.userConfig && lms.userConfig.testStatus === 'ok'));
               }
               updateModelTriggerLabel(); renderModelPopover(); break;
             }
