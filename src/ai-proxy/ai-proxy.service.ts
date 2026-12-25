@@ -93,6 +93,9 @@ function inferProviderFromModelId(modelId?: string | null): string {
   if (raw.startsWith('anthropic/') || raw.startsWith('anthropic:') || raw.startsWith('claude')) {
     return 'anthropic';
   }
+  if (raw.startsWith('cloudflare/') || raw.startsWith('cloudflare:') || raw.startsWith('@cf/')) {
+    return 'cloudflare';
+  }
   if (
     raw.startsWith('mistral') ||
     raw.startsWith('codestral') ||
@@ -148,6 +151,9 @@ function inferStoredModelSpec(
   if (resolved === 'anthropic') {
     return { provider: 'anthropic', name: model.replace(/^anthropic[/:]/i, '') };
   }
+  if (resolved === 'cloudflare') {
+    return { provider: 'cloudflare', name: model.replace(/^cloudflare[/:]/i, '') };
+  }
   if (resolved === 'groq') {
     return { provider: 'groq', name: model.replace(/^groq\//i, '') };
   }
@@ -175,6 +181,8 @@ function defaultModelForProvider(providerId: string): string {
       return 'google/gemini-3.5-flash';
     case 'anthropic':
       return 'anthropic/claude-sonnet-4-6';
+    case 'cloudflare':
+      return '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
     case 'groq':
       return 'llama-3.3-70b-versatile';
     case 'openai':

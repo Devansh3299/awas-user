@@ -63,12 +63,13 @@ export const PROVIDER_CATALOG: ProviderCatalogItem[] = [
     requiresApiKey: true,
     supportsBaseUrl: false,
     docsUrl: 'https://console.groq.com/keys',
-    defaultModelId: 'llama-3.3-70b-versatile',
+    defaultModelId: 'openai/gpt-oss-120b',
     models: [
-      { modelId: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile', contextWindow: 128000, recommended: true },
+      { modelId: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', contextWindow: 131072, recommended: true },
+      { modelId: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', contextWindow: 131072 },
+      { modelId: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile', contextWindow: 128000 },
       { modelId: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant', contextWindow: 128000 },
-      { modelId: 'mixtral-8x7b-32768', label: 'Mixtral 8x7B', contextWindow: 32768 },
-      { modelId: 'gemma2-9b-it', label: 'Gemma2 9B IT', contextWindow: 8192 },
+      { modelId: 'meta-llama/llama-4-scout-17b-16e-instruct', label: 'Llama 4 Scout 17B', contextWindow: 131072 },
     ],
   },
   {
@@ -99,6 +100,26 @@ export const PROVIDER_CATALOG: ProviderCatalogItem[] = [
       { modelId: 'anthropic/claude-sonnet-5-5', label: 'Claude Sonnet 5.5', contextWindow: 200000 },
       { modelId: 'anthropic/claude-opus-4-7', label: 'Claude Opus 4.7', contextWindow: 200000 },
       { modelId: 'anthropic/claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5', contextWindow: 200000 },
+    ],
+  },
+  {
+    providerId: 'cloudflare',
+    displayName: 'Cloudflare Workers AI',
+    description: 'Serverless edge AI inference on Cloudflare Workers AI.',
+    requiresApiKey: true,
+    supportsBaseUrl: true,
+    defaultBaseUrl: 'https://api.cloudflare.com/client/v4/accounts/a0015c58a19ec5a7d0002d201b72ef9b/ai/v1',
+    docsUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+    defaultModelId: '@cf/ibm-granite/granite-4.0-h-micro',
+    models: [
+      { modelId: '@cf/ibm-granite/granite-4.0-h-micro', label: 'IBM Granite 4.0 H Micro (Free)', contextWindow: 131000, recommended: true },
+      { modelId: '@cf/utter-project/eurollm-9b-it', label: 'EuroLLM 9B IT (Free)', contextWindow: 32000 },
+      { modelId: '@cf/daily-co/phonellm-mini-alpha-2', label: 'PhoneLLM Mini Alpha 2 (Free)', contextWindow: 262140 },
+      { modelId: '@cf/mistral/mistral-7b-instruct-v0.2-lora', label: 'Mistral 7B Instruct v0.2 LoRA (Free)', contextWindow: 15000 },
+      { modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Llama 3.3 70B Instruct (Fast)', contextWindow: 128000 },
+      { modelId: '@cf/meta/llama-3.1-8b-instruct', label: 'Llama 3.1 8B Instruct', contextWindow: 128000 },
+      { modelId: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Qwen 2.5 Coder 32B', contextWindow: 32768 },
+      { modelId: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b', label: 'DeepSeek R1 Distill Qwen 32B', contextWindow: 80000 },
     ],
   },
   {
@@ -759,6 +780,27 @@ export class LlmConnectionService {
         success: true,
         count: models.length,
         models: models.length > 0 ? models : (PROVIDER_CATALOG.find((c) => c.providerId === 'gemini')?.models || []),
+      };
+    }
+
+    if (providerId === 'cloudflare') {
+      const key = apiKey;
+      if (!key) throw new Error('No Cloudflare API token configured for user');
+      const resp = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
+        headers: { Authorization: `Bearer ${key}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!resp.ok) throw new Error(`Cloudflare token verify returned status ${resp.status}`);
+      const data = await resp.json();
+      if (!data?.success || data?.result?.status !== 'active') {
+        throw new Error(`Cloudflare API token is not active (${data?.result?.status || 'invalid'})`);
+      }
+      const cfModels = PROVIDER_CATALOG.find((c) => c.providerId === 'cloudflare')?.models || [];
+      return {
+        success: true,
+        count: cfModels.length,
+        models: cfModels,
       };
     }
 

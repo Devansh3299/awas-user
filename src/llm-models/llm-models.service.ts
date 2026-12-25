@@ -27,11 +27,11 @@ export const PROVIDER_CATALOGUE = [
     supportsBaseUrl: false,
     docsUrl: 'https://console.groq.com/keys',
     models: [
-      { modelId: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile', contextWindow: 128000, recommended: true },
+      { modelId: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', contextWindow: 131072, recommended: true },
+      { modelId: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', contextWindow: 131072, recommended: false },
+      { modelId: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B Versatile', contextWindow: 128000, recommended: false },
       { modelId: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B Instant', contextWindow: 128000, recommended: false },
-      { modelId: 'mixtral-8x7b-32768', label: 'Mixtral 8x7B', contextWindow: 32768, recommended: false },
-      { modelId: 'gemma2-9b-it', label: 'Gemma2 9B IT', contextWindow: 8192, recommended: false },
-      { modelId: 'llama3-70b-8192', label: 'Llama3 70B', contextWindow: 8192, recommended: false },
+      { modelId: 'meta-llama/llama-4-scout-17b-16e-instruct', label: 'Llama 4 Scout 17B', contextWindow: 131072, recommended: false },
     ],
     envVars: ['GROQ_API_KEY'],
   },
@@ -64,6 +64,27 @@ export const PROVIDER_CATALOGUE = [
       { modelId: 'anthropic/claude-haiku-4-5-20251001', label: 'Claude Haiku 4.5', contextWindow: 200000, recommended: false },
     ],
     envVars: ['ANTHROPIC_API_KEY'],
+  },
+  {
+    providerId: 'cloudflare',
+    displayName: 'Cloudflare Workers AI',
+    description: 'Serverless edge AI inference on Cloudflare Workers AI (Llama 3.3, Qwen Coder, DeepSeek R1).',
+    requiresApiKey: true,
+    supportsBaseUrl: true,
+    defaultBaseUrl: 'https://api.cloudflare.com/client/v4/accounts/a0015c58a19ec5a7d0002d201b72ef9b/ai/v1',
+    docsUrl: 'https://dash.cloudflare.com/profile/api-tokens',
+    models: [
+      { modelId: '@cf/ibm-granite/granite-4.0-h-micro', label: 'IBM Granite 4.0 H Micro (Free)', contextWindow: 131000, recommended: true },
+      { modelId: '@cf/utter-project/eurollm-9b-it', label: 'EuroLLM 9B IT (Free)', contextWindow: 32000, recommended: false },
+      { modelId: '@cf/daily-co/phonellm-mini-alpha-2', label: 'PhoneLLM Mini Alpha 2 (Free)', contextWindow: 262140, recommended: false },
+      { modelId: '@cf/mistral/mistral-7b-instruct-v0.2-lora', label: 'Mistral 7B Instruct v0.2 LoRA (Free)', contextWindow: 15000, recommended: false },
+      { modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', label: 'Llama 3.3 70B Instruct (Fast)', contextWindow: 128000, recommended: false },
+      { modelId: '@cf/meta/llama-3.1-8b-instruct', label: 'Llama 3.1 8B Instruct', contextWindow: 128000, recommended: false },
+      { modelId: '@cf/qwen/qwen2.5-coder-32b-instruct', label: 'Qwen 2.5 Coder 32B', contextWindow: 32768, recommended: false },
+      { modelId: '@cf/deepseek-ai/deepseek-r1-distill-qwen-32b', label: 'DeepSeek R1 Distill Qwen 32B', contextWindow: 80000, recommended: false },
+      { modelId: '@cf/mistralai/mistral-small-3.1-24b-instruct', label: 'Mistral Small 3.1 24B', contextWindow: 128000, recommended: false },
+    ],
+    envVars: ['CLOUDFLARE_API_TOKEN', 'CLOUDFLARE_ACCOUNT_ID'],
   },
   {
     providerId: 'ollama',
@@ -187,11 +208,19 @@ export class LlmModelsService {
       process.env.GEMINI_API_KEY ||
       '';
 
-    const [lmsProbe, ollamaProbe, geminiProbe, mastraProvidersProbe] = await Promise.allSettled([
+    const groqConn = connectionMap.get('groq');
+    const groqSaved = configMap.get('groq');
+    const groqKeyInfo = resolveStoredSecret(groqConn?.apiKey, groqSaved?.apiKey);
+    const groqPlainKey = groqKeyInfo.value || process.env.GROQ_API_KEY || '';
+
+    const [lmsProbe, ollamaProbe, geminiProbe, groqProbe, mastraProvidersProbe] = await Promise.allSettled([
       this.llmConnectionService.fetchLiveModels('lm-studio'),
       this.probeOllamaModels(ollamaUrl),
       geminiPlainKey && !geminiPlainKey.includes('your-')
         ? this.fetchLiveGeminiModels(geminiPlainKey)
+        : Promise.resolve([]),
+      groqPlainKey && !groqPlainKey.includes('your-')
+        ? this.fetchLiveGroqModels(groqPlainKey)
         : Promise.resolve([]),
       fetch(`${getMastraBaseUrl()}/api/agents/providers`, {
         headers: { 'Content-Type': 'application/json' },
@@ -237,6 +266,8 @@ export class LlmModelsService {
 
     const liveGeminiModels: any[] =
       geminiProbe.status === 'fulfilled' ? geminiProbe.value : [];
+    const liveGroqModels: any[] =
+      groqProbe.status === 'fulfilled' ? groqProbe.value : [];
 
     return PROVIDER_CATALOGUE.map((provider) => {
       const saved = configMap.get(provider.providerId);
@@ -246,6 +277,8 @@ export class LlmModelsService {
 
       if (provider.providerId === 'gemini' && liveGeminiModels.length > 0) {
         models = liveGeminiModels;
+      } else if (provider.providerId === 'groq' && liveGroqModels.length > 0) {
+        models = liveGroqModels;
       } else if (provider.providerId === 'ollama' && liveOllamaModels.length > 0) {
         models = liveOllamaModels;
       } else if (provider.providerId === 'lm-studio' && liveLmStudioModels.length > 0) {
@@ -628,7 +661,29 @@ export class LlmModelsService {
             const err = await resp.json().catch(() => ({}));
             return { success: false, latencyMs: Date.now() - start, message: err?.error?.message ?? `HTTP ${resp.status}` };
           }
-          return { success: true, latencyMs: Date.now() - start, message: 'Connected to Google Gemini API.', modelId: modelId ?? 'google/gemini-2.0-flash' };
+          return { success: true, latencyMs: Date.now() - start, message: 'Connected to Google Gemini API.', modelId: modelId ?? 'google/gemini-3.5-flash' };
+        }
+
+        case 'cloudflare': {
+          const key = apiKey;
+          if (!key) {
+            return { success: false, latencyMs: 0, message: 'No Cloudflare API token configured for user' };
+          }
+          const resp = await fetch('https://api.cloudflare.com/client/v4/user/tokens/verify', {
+            headers: { Authorization: `Bearer ${key}` },
+            signal: AbortSignal.timeout(10000),
+          });
+          const data: any = await resp.json().catch(() => ({}));
+          if (!resp.ok || data?.success !== true || data?.result?.status !== 'active') {
+            const msg = data?.errors?.[0]?.message || `Cloudflare token verification failed (HTTP ${resp.status})`;
+            return { success: false, latencyMs: Date.now() - start, message: msg };
+          }
+          return {
+            success: true,
+            latencyMs: Date.now() - start,
+            message: 'Cloudflare API token verified and active.',
+            modelId: modelId ?? '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+          };
         }
 
         case 'ollama': {
@@ -889,6 +944,71 @@ export class LlmModelsService {
     });
 
     this.geminiModelsInFlight.set(cacheKey, promise);
+    return promise;
+  }
+
+  private readonly groqModelsCache = new Map<string, { expiresAt: number; models: any[] }>();
+  private readonly groqModelsInFlight = new Map<string, Promise<any[]>>();
+
+  private async fetchLiveGroqModels(apiKey: string): Promise<any[]> {
+    const cacheKey = this.hashKey(apiKey);
+    const cached = this.groqModelsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      this.groqModelsCache.delete(cacheKey);
+      this.groqModelsCache.set(cacheKey, cached);
+      return cached.models;
+    }
+
+    const inFlight = this.groqModelsInFlight.get(cacheKey);
+    if (inFlight) return inFlight;
+
+    const promise = (async () => {
+      try {
+        const resp = await fetch('https://api.groq.com/openai/v1/models', {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!resp.ok) return [];
+        const data: any = await resp.json();
+        const rawList = Array.isArray(data?.data) ? data.data : [];
+
+        const EXCLUDED_RE = /(whisper|tts|playai|orpheus|guard|safeguard|embed|moderation|distil-whisper)/i;
+        const models = rawList
+          .filter((m: any) => {
+            if (m?.active === false) return false;
+            const id = String(m?.id || '').trim();
+            if (!id || EXCLUDED_RE.test(id)) return false;
+            return true;
+          })
+          .map((m: any, idx: number) => {
+            const id = String(m.id).trim();
+            return {
+              modelId: id,
+              label: id,
+              contextWindow: Number(m.context_window) || 128000,
+              recommended: idx === 0,
+            };
+          });
+
+        if (models.length > 0) {
+          if (this.groqModelsCache.size >= this.MAX_GEMINI_CACHE_ENTRIES) {
+            const oldest = this.groqModelsCache.keys().next().value;
+            if (oldest) this.groqModelsCache.delete(oldest);
+          }
+          this.groqModelsCache.set(cacheKey, {
+            expiresAt: Date.now() + 5 * 60_000,
+            models,
+          });
+        }
+        return models;
+      } catch {
+        return [];
+      }
+    })().finally(() => {
+      this.groqModelsInFlight.delete(cacheKey);
+    });
+
+    this.groqModelsInFlight.set(cacheKey, promise);
     return promise;
   }
 }
