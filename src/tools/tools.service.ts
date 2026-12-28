@@ -785,21 +785,69 @@ export class ToolsService {
         } catch (urlErr: any) {
           return fail(urlErr?.message || 'Invalid or restricted MCP endpoint URL.');
         }
-        const headers: Record<string, string> = { Accept: 'application/json, text/event-stream' };
+        const headers: Record<string, string> = {};
         if (secret) headers['Authorization'] = `Bearer ${secret}`;
-        const mcpRes = await fetch(parsedUrl.toString(), {
-          method: 'GET',
-          headers,
-          redirect: 'error',
-          signal: AbortSignal.timeout(4500),
-        });
-        if (mcpRes.status === 401 || mcpRes.status === 403) {
-          return fail(`MCP server rejected credentials (HTTP ${mcpRes.status}).`);
+
+        // Perform a real Mastra MCPClient handshake + tool discovery first
+        let discoveredTools: Array<{ id: string; name: string; description: string }> | null = null;
+        try {
+          const internalHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+          const internalSecret = process.env.INTERNAL_API_SECRET?.trim();
+          if (internalSecret) internalHeaders['x-internal-secret'] = internalSecret;
+
+          const discoverRes = await fetch(`${getMastraBaseUrl()}/api/mcp/discover`, {
+            method: 'POST',
+            headers: internalHeaders,
+            body: JSON.stringify({
+              name: savedConn?.name || toolId,
+              url: parsedUrl.toString(),
+              ...(Object.keys(headers).length > 0 ? { headers } : {}),
+            }),
+            signal: AbortSignal.timeout(15_000),
+          });
+          const discoverJson = await discoverRes.json().catch(() => null);
+          if (discoverRes.ok && discoverJson?.success) {
+            const toolsList: Array<{ id: string; name: string; description: string }> =
+              Array.isArray(discoverJson.tools) ? discoverJson.tools : [];
+            discoveredTools = toolsList;
+            successMessage = `MCP handshake succeeded — discovered ${toolsList.length} tool${toolsList.length === 1 ? '' : 's'}.`;
+            if (savedConn) {
+              const prevCfg = ((savedConn.config as Record<string, any>) || {});
+              await this.prisma.toolConnection
+                .updateMany({
+                  where: { userId, toolId },
+                  data: {
+                    config: {
+                      ...prevCfg,
+                      toolCount: toolsList.length,
+                      discoveredTools: toolsList.slice(0, 50),
+                    },
+                  },
+                })
+                .catch(() => {});
+            }
+          } else if (discoverJson?.error) {
+            return fail(discoverJson.error);
+          }
+        } catch {
+          // Fall back to direct HTTP reachability check if Mastra engine is unreachable
         }
-        if (mcpRes.status >= 500) {
-          return fail(`MCP server returned server error (HTTP ${mcpRes.status}).`);
+
+        if (discoveredTools === null) {
+          const mcpRes = await fetch(parsedUrl.toString(), {
+            method: 'GET',
+            headers: { Accept: 'application/json, text/event-stream', ...headers },
+            redirect: 'error',
+            signal: AbortSignal.timeout(4500),
+          });
+          if (mcpRes.status === 401 || mcpRes.status === 403) {
+            return fail(`MCP server rejected credentials (HTTP ${mcpRes.status}).`);
+          }
+          if (mcpRes.status >= 500) {
+            return fail(`MCP server returned server error (HTTP ${mcpRes.status}).`);
+          }
+          successMessage = `MCP endpoint reachable (HTTP ${mcpRes.status}).`;
         }
-        successMessage = `MCP endpoint reachable (HTTP ${mcpRes.status}).`;
       } else {
         return fail(`Live verification is not supported for connector '${toolId}'.`);
       }

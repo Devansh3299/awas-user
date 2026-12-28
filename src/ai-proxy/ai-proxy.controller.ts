@@ -224,6 +224,23 @@ export class AiProxyController {
     res.status(engineResponse.status).json(engineResponse.data);
   }
 
+  @UseGuards(JwtAuthGuard)
+  @Get('mcp/servers')
+  async listMcpServers(@Req() req: Request, @Res() res: Response) {
+    const userId = String((req.user as any).id);
+    const data = await this.aiProxyService.listMcpServersForUser(userId);
+    res.status(200).json(data);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Post('mcp/discover')
+  @HttpCode(HttpStatus.OK)
+  async discoverMcpServer(@Req() req: Request, @Res() res: Response) {
+    const userId = String((req.user as any).id);
+    const data = await this.aiProxyService.discoverMcpServer(userId, req.body ?? {});
+    res.status(data?.success === false ? 400 : 200).json(data);
+  }
+
   // ── Chat / Run Streaming Pipeline ──────────────────────────────────────────
 
   @UseGuards(JwtAuthGuard, RateLimitGuard)

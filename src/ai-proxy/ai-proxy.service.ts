@@ -1852,6 +1852,9 @@ export class AiProxyService {
       if (forwardBody.threadId || forwardBody.resourceId) {
         forwardBody.resourceId = userId;
       }
+      if (forwardBody.maxSteps === undefined) {
+        forwardBody.maxSteps = 10;
+      }
       forwardBody.tracingOptions = {
         ...(forwardBody.tracingOptions ?? {}),
         metadata: {
@@ -1875,6 +1878,182 @@ export class AiProxyService {
       };
     }
     return forwardBody;
+  }
+
+  private async getUserMcpServers(
+    userId: string,
+  ): Promise<Array<{ id: string; name: string; url: string; headers?: Record<string, string> }>> {
+    if (!userId) return [];
+    try {
+      const connections = await this.prisma.toolConnection.findMany({
+        where: { userId },
+        orderBy: { updatedAt: 'desc' },
+      });
+
+      const servers: Array<{
+        id: string;
+        name: string;
+        url: string;
+        headers?: Record<string, string>;
+      }> = [];
+
+      for (const conn of connections) {
+        const cfg = ((conn.config as Record<string, any>) || {});
+        const isMcp =
+          String(conn.type || '').toUpperCase() === 'MCP' ||
+          String(conn.toolId || '').toLowerCase().includes('mcp') ||
+          Boolean(cfg.mcpUrl);
+        if (!isMcp) continue;
+        if (cfg.enabled === false) continue;
+
+        const url = String(cfg.mcpUrl || cfg.customEndpoint || cfg.hostUrl || '').trim();
+        if (!url) continue;
+
+        const headers: Record<string, string> = {};
+        if (cfg.headers && typeof cfg.headers === 'object') {
+          for (const [k, v] of Object.entries(cfg.headers)) {
+            if (typeof v === 'string' && v.trim()) {
+              headers[k] = v.trim();
+            }
+          }
+        }
+        const tokenRes = tryDecryptSecret(conn.token);
+        const apiKeyRes = tryDecryptSecret(conn.apiKey);
+        const secret =
+          (!tokenRes.unreadable && tokenRes.value) ||
+          (!apiKeyRes.unreadable && apiKeyRes.value) ||
+          '';
+        if (secret && !headers.Authorization && !headers.authorization) {
+          headers.Authorization = `Bearer ${secret}`;
+        }
+
+        servers.push({
+          id: conn.toolId,
+          name: conn.name || conn.toolId,
+          url,
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        });
+      }
+
+      return servers;
+    } catch (err: any) {
+      this.logger.warn(`Failed loading user MCP servers: ${err?.message || err}`);
+      return [];
+    }
+  }
+
+  async listMcpServersForUser(userId: string): Promise<{
+    builtIn: any[];
+    custom: any[];
+  }> {
+    let builtIn: any[] = [];
+    try {
+      const res = await engineFetch(`${getMastraBaseUrl()}/api/mcp/built-in`, {
+        method: 'GET',
+        headers: this.getInternalHeaders(),
+      }, 10_000);
+      if (res.ok) {
+        const data = await res.json();
+        builtIn = Array.isArray(data?.servers) ? data.servers : [];
+      }
+    } catch {
+      builtIn = [];
+    }
+
+    const connections = userId
+      ? await this.prisma.toolConnection.findMany({
+          where: { userId },
+          orderBy: { updatedAt: 'desc' },
+        })
+      : [];
+
+    const custom = connections
+      .filter((c) => {
+        const cfg = ((c.config as Record<string, any>) || {});
+        return (
+          String(c.type || '').toUpperCase() === 'MCP' ||
+          String(c.toolId || '').toLowerCase().includes('mcp') ||
+          Boolean(cfg.mcpUrl)
+        );
+      })
+      .map((c) => {
+        const cfg = ((c.config as Record<string, any>) || {});
+        return {
+          id: c.toolId,
+          name: c.name || c.toolId,
+          url: String(cfg.mcpUrl || cfg.customEndpoint || cfg.hostUrl || ''),
+          transport: 'http',
+          enabled: cfg.enabled !== false,
+          status: c.status || 'Configured',
+          hasAuth: Boolean(c.token || c.apiKey),
+          toolCount: typeof cfg.toolCount === 'number' ? cfg.toolCount : undefined,
+          tools: Array.isArray(cfg.discoveredTools) ? cfg.discoveredTools : [],
+          lastTested: c.lastTested,
+          latencyMs: c.latencyMs,
+          updatedAt: c.updatedAt,
+        };
+      });
+
+    return { builtIn, custom };
+  }
+
+  async discoverMcpServer(
+    userId: string,
+    body: { name?: string; url?: string; token?: string; headers?: Record<string, string>; toolId?: string },
+  ): Promise<any> {
+    const rawUrl = String(body?.url || '').trim();
+    if (!rawUrl) {
+      throw new BadRequestException('MCP server URL is required.');
+    }
+
+    const allowLocalMcp =
+      process.env.NODE_ENV !== 'production' || process.env.ALLOW_LOCAL_MCP === 'true';
+    await assertSafeExternalUrlWithDns(rawUrl, {
+      allowLocalhost: allowLocalMcp,
+      label: 'MCP server URL',
+    });
+
+    const headers: Record<string, string> = {};
+    if (body?.headers && typeof body.headers === 'object') {
+      for (const [k, v] of Object.entries(body.headers)) {
+        if (typeof v === 'string' && v.trim()) {
+          headers[k] = v.trim();
+        }
+      }
+    }
+
+    let secret = typeof body?.token === 'string' ? body.token.trim() : '';
+    if ((!secret || secret.includes('••••')) && body?.toolId && userId) {
+      const saved = await this.prisma.toolConnection.findFirst({
+        where: { userId, toolId: body.toolId },
+      });
+      const decTok = tryDecryptSecret(saved?.token);
+      const decKey = tryDecryptSecret(saved?.apiKey);
+      secret =
+        (!decTok.unreadable && decTok.value) ||
+        (!decKey.unreadable && decKey.value) ||
+        '';
+    }
+    if (secret && !secret.includes('••••') && !headers.Authorization && !headers.authorization) {
+      headers.Authorization = `Bearer ${secret}`;
+    }
+
+    const res = await engineFetch(
+      `${getMastraBaseUrl()}/api/mcp/discover`,
+      {
+        method: 'POST',
+        headers: this.getInternalHeaders(),
+        body: JSON.stringify({
+          name: body?.name || body?.toolId || 'custom_mcp',
+          url: rawUrl,
+          ...(Object.keys(headers).length > 0 ? { headers } : {}),
+        }),
+      },
+      18_000,
+    );
+
+    const data = await this.safeParseResponse(res);
+    return data;
   }
 
   async streamRequest(
@@ -1901,6 +2080,12 @@ export class AiProxyService {
     headers.Accept = 'text/event-stream';
 
     const forwardBody = this.buildExecutionBody(req.body, req, userId, userLlm, requestedMode);
+    if (agentId === 'mcp-agent') {
+      const userMcpServers = await this.getUserMcpServers(userId);
+      if (userMcpServers.length > 0 && forwardBody?.requestContext) {
+        forwardBody.requestContext.mcpServers = userMcpServers;
+      }
+    }
 
     try {
       return await this.openUnlimitedStreamFetch(
